@@ -1,0 +1,5 @@
+initial_cash: 100000
+commission: 0.00015
+minimum_fee: 5
+sell_tax: 0.0005
+slippage: 0.001

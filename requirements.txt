@@ -2,7 +2,7 @@
 akshare>=1.14.0
 baostock>=0.8.8
 duckdb>=1.1.0
-polars>=1.0.0
+-r requirements-local.txt
 pyarrow>=17.0.0
 
 # 因子计算与机器学习
@@ -18,6 +18,5 @@ vectorbt>=0.26.0
 optuna>=4.0.0
 
 # 工具类
-pyyaml>=6.0.0
 loguru>=0.7.0
 tqdm>=4.66.0
