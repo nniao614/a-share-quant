@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 量化数据与模型产物（通过 Google Drive 同步，不进 Git）
+data/
+*.parquet
+*.duckdb
+*.csv
+*.h5
+*.pkl
+*.joblib
+*.pt
+*.pth
+models/saved/
+
+# 环境变量与密钥（如 Tushare Token）
+.env
+configs/secrets.yaml
+
+# Jupyter / Colab
+.ipynb_checkpoints/
+
+# 系统文件
+.DS_Store

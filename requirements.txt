@@ -1,0 +1,23 @@
+# 数据获取与存储
+akshare>=1.14.0
+baostock>=0.8.8
+duckdb>=1.1.0
+polars>=1.0.0
+pyarrow>=17.0.0
+
+# 因子计算与机器学习
+numpy>=1.26.0
+pandas>=2.2.0
+scipy>=1.13.0
+scikit-learn>=1.5.0
+lightgbm>=4.5.0
+catboost>=1.2.0
+
+# 向量化回测与参数寻优
+vectorbt>=0.26.0
+optuna>=4.0.0
+
+# 工具类
+pyyaml>=6.0.0
+loguru>=0.7.0
+tqdm>=4.66.0
