@@ -109,6 +109,11 @@ def main() -> None:
     parser.add_argument("--ma-window", type=int, default=20)
     parser.add_argument("--top", type=int, default=1)
     parser.add_argument("--rebalance-days", type=int, default=5)
+    parser.add_argument(
+        "--retry-rejected",
+        action="store_true",
+        help="Retry blocked ETF orders until filled or replaced",
+    )
     parser.add_argument("--wfo", action="store_true")
     parser.add_argument("--train-days", type=int, default=504)
     parser.add_argument("--test-days", type=int, default=126)
@@ -147,6 +152,7 @@ def main() -> None:
             bars,
             costs,
             train_days=args.train_days,
+            retry_rejected=args.retry_rejected,
             test_days=args.test_days,
             rebalance_days=args.rebalance_days,
         )
@@ -168,7 +174,7 @@ def main() -> None:
             top_k=args.top,
             rebalance_days=args.rebalance_days,
         )
-        equity, orders = replay(signals, costs)
+        equity, orders = replay(signals, costs, retry_rejected=args.retry_rejected)
         signals.write_parquet(args.out / "signals.parquet")
 
     metrics = compute_metrics(
@@ -177,6 +183,8 @@ def main() -> None:
         benchmark_bars=bars,
         benchmark_symbol=costs.benchmark,
     )
+    metrics["retry_rejected"] = args.retry_rejected
+    metrics["rebalance_days"] = args.rebalance_days
     equity.write_parquet(args.out / "equity.parquet")
     orders.write_parquet(args.out / "orders.parquet")
     (args.out / "metrics.json").write_text(

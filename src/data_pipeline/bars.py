@@ -194,8 +194,26 @@ def validate(
             raise ValueError("daily target_weight sum cannot exceed 1.0")
 
     df = df.sort(KEY)
+    if "adj_factor" in df.columns:
+        _check_adjustments(df)
     if df.filter(
         pl.col("delisted").shift(1).over("symbol") & ~pl.col("delisted")
     ).height:
         raise ValueError("delisting must be permanent")
     return df
+
+
+def _check_adjustments(df: pl.DataFrame) -> None:
+    # The first observation can inherit an arbitrary pre-window factor.
+    prev = pl.col("close").shift(1).over("symbol")
+    factor = pl.col("adj_factor")
+    ratio = factor / factor.shift(1).over("symbol")
+    dividend = pl.col("cash_dividend") if "cash_dividend" in df.columns else pl.lit(0.0)
+    split = pl.col("split_ratio") if "split_ratio" in df.columns else pl.lit(1.0)
+    expected = split * prev / (prev - dividend)
+    mismatch = (prev <= dividend) | ((ratio / expected - 1).abs() > 1e-6)
+    invalid = df.filter(mismatch).head(1)
+    if invalid.height:
+        raise ValueError(
+            f"{invalid['date'][0]} {invalid['symbol'][0]}: adj_factor inconsistent with cash_dividend/split_ratio; refresh ETF data or verify events"
+        )

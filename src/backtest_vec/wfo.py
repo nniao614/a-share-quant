@@ -10,6 +10,16 @@ from src.backtest_event.metrics import compute_metrics
 from src.factors.etf_rotation import etf_rotation_weights
 
 
+def _training_rank(metrics: dict[str, Any]) -> tuple[float, float, float]:
+    """Extend the Calmar ordering at zero drawdown without changing reports."""
+    ret = float(metrics["total_return"])
+    calmar = metrics["calmar"]
+    if calmar is None:
+        calmar = float("inf") if ret > 0 else (0.0 if ret == 0 else float("-inf"))
+    sharpe = metrics["sharpe"]
+    return (calmar, sharpe if sharpe is not None else float("-inf"), ret)
+
+
 def run_wfo(
     bars: pl.DataFrame,
     costs: Costs,
@@ -20,6 +30,7 @@ def run_wfo(
     ma_windows: tuple[int, ...] = (20, 60),
     top_ks: tuple[int, ...] = (1, 2),
     rebalance_days: int = 5,
+    retry_rejected: bool = False,
     risk_symbols: set[str] | None = None,
     defensive_symbols: set[str] | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, list[dict[str, Any]]]:
@@ -76,11 +87,9 @@ def run_wfo(
                 risk_symbols=risk_symbols,
                 defensive_symbols=defensive_symbols,
             )
-            eq, ords = replay(sig, costs)
+            eq, ords = replay(sig, costs, retry_rejected=retry_rejected)
             m = compute_metrics(eq, ords)
-            calmar = m["calmar"] if m["calmar"] is not None else -1e9
-            sharpe = m["sharpe"] if m["sharpe"] is not None else -1e9
-            rank_key = (float(calmar), float(sharpe), float(m["total_return"]))
+            rank_key = _training_rank(m)
             if best_score is None or rank_key > best_score:
                 best_score = rank_key
                 best_params = (mw, maw, tk)
@@ -130,7 +139,7 @@ def run_wfo(
 
     # Carry the ledger across folds. Retain the previous close as a metric
     # baseline without counting it as an OOS session.
-    ledger, orders = replay(pl.concat(decisions), costs)
+    ledger, orders = replay(pl.concat(decisions), costs, retry_rejected=retry_rejected)
     equity = ledger.with_columns(
         prior_equity=pl.col("equity").shift(1),
         prior_date=pl.col("date").shift(1),

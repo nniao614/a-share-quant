@@ -137,6 +137,7 @@ class EtfTests(unittest.TestCase):
                 "upper": [None, 1.078, 2.178],
                 "lower": [None, 0.882, 1.782],
                 "adj_factor": [1.0, 1.02, 0.51],
+                "cash_dividend": [0.0, 1 - 1 / 1.02, 0.0],
                 "split_ratio": [1.0, 1.0, 0.5],
                 "target_weight": [1.0, 1.0, 1.0],
             }
@@ -253,8 +254,14 @@ class EtfTests(unittest.TestCase):
             rebalance=pl.col("date") == bars["date"][0],
         )
         eq, orders = replay(bars, self.costs)
+        ratio = bars["close"][1] / (bars["close"][1] - 0.02)
         adjusted, _ = replay(
-            bars.with_columns(cash_dividend=pl.when(event).then(0.02).otherwise(0.0)),
+            bars.with_columns(
+                cash_dividend=pl.when(event).then(0.02).otherwise(0.0),
+                adj_factor=pl.when(risk & (pl.col("date") >= bars["date"][2]))
+                .then(ratio)
+                .otherwise(1.0),
+            ).with_columns(hfq_close=pl.col("close") * pl.col("adj_factor")),
             self.costs,
         )
         self.assertEqual(orders.height, 1)
@@ -307,3 +314,70 @@ class EtfTests(unittest.TestCase):
             _confirm_trading("szTEST", date(2024, 11, 1), 2.1, 2.0)
             with self.assertRaisesRegex(ValueError, "conflicting"):
                 _confirm_trading("szTEST", date(2024, 11, 1), 2.1, 1.99)
+
+    def test_retry_blocked_buy_and_supersede(self):
+        bars = (
+            _synthetic_etf_panel(5)
+            .filter(pl.col("symbol") == "510300")
+            .with_columns(
+                target_weight=pl.lit(1.0),
+                rebalance=pl.Series([True, False, False, False, False]),
+                suspended=pl.Series([False, True, False, False, False]),
+            )
+        )
+        _, off = replay(bars, self.costs)
+        _, on = replay(bars, self.costs, retry_rejected=True)
+        self.assertEqual(off["status"].to_list(), ["unavailable"])
+        self.assertEqual(on["status"].to_list(), ["unavailable", "filled"])
+        self.assertEqual(on["date"][1], bars["date"][2])
+        bars[1, "rebalance"] = True
+        bars[1, "target_weight"] = 0.0
+        _, updated = replay(bars, self.costs, retry_rejected=True)
+        self.assertTrue(updated.equals(off))
+
+    def test_retry_blocked_sale_before_purchase(self):
+        bars = _synthetic_etf_panel(5).filter(pl.col("role") == "risk")
+        dates = bars["date"].unique().sort()
+        first = pl.col("symbol") == "510300"
+        bars = bars.with_columns(
+            target_weight=(first == (pl.col("date") == dates[0])).cast(pl.Float64),
+            rebalance=pl.col("date") <= dates[1],
+            open=pl.when(first & (pl.col("date") == dates[2]))
+            .then(pl.col("lower"))
+            .otherwise(pl.col("open")),
+        )
+        _, orders = replay(bars, self.costs, retry_rejected=True)
+        self.assertEqual(
+            orders.filter(pl.col("date") == dates[2])["status"][0], "limit"
+        )
+        retry = orders.filter(pl.col("date") == dates[3])
+        self.assertEqual(retry["symbol"].to_list(), ["510300", "510500"])
+        self.assertEqual(retry["status"].to_list(), ["filled", "filled"])
+        self.assertEqual(orders["date"][-1], dates[3])
+
+    def test_action_consistency_before_any_purchase(self):
+        bars = _synthetic_etf_panel(3)
+        for col, value in [
+            ("cash_dividend", 0.02),
+            ("split_ratio", 0.5),
+            ("adj_factor", 1.1),
+        ]:
+            with (
+                self.subTest(col=col),
+                self.assertRaisesRegex(ValueError, "510300.*adj_factor"),
+            ):
+                df = bars.with_columns(cash_dividend=0.0, split_ratio=1.0)
+                df[1, col] = value
+                validate(df, price_decimals=3, require_dense=False)
+
+    def test_zero_drawdown_training_order(self):
+        from src.backtest_vec.wfo import _training_rank
+
+        def rank(ret, calmar):
+            return _training_rank(
+                {"total_return": ret, "calmar": calmar, "sharpe": None}
+            )
+
+        self.assertGreater(rank(0.01, None), rank(0.0, None))
+        self.assertGreater(rank(0.0, None), rank(-0.02, -0.5))
+        self.assertGreater(rank(0.02, 1.0), rank(0.03, 0.5))

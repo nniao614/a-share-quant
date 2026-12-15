@@ -76,6 +76,7 @@ def replay(
     *,
     price_decimals: int | None = None,
     require_dense: bool | None = None,
+    retry_rejected: bool = False,
     corporate_action_mode: str | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     has_target = "target" in frame.columns
@@ -115,6 +116,8 @@ def replay(
     pending_shares: dict[str, int] = {}
     rebalance = False
     pending_weights: dict[str, float] = {}
+    # Unfinished symbol -> original weight and side. Never reverse a retry.
+    retries: dict[str, tuple[float, bool]] = {}
     previous_factor: dict[str, float] = {}
     last_close: dict[str, Decimal] = {}
     equity, orders = [], []
@@ -167,9 +170,11 @@ def replay(
                         )
             previous_factor[symbol] = factor
 
+        if rebalance:
+            retries.clear()
         if not weight_mode:
             pending_targets = pending_shares
-        elif not rebalance:
+        elif not rebalance and not retries:
             pending_targets = {}
         else:
             open_equity = cash + sum(
@@ -179,7 +184,9 @@ def replay(
             )
             pending_targets = {}
             for s, row in rows.items():
-                w = pending_weights.get(s, 0.0)
+                if not rebalance and s not in retries:
+                    continue
+                w = pending_weights.get(s, 0.0) if rebalance else retries[s][0]
                 if w <= 0.0:
                     pending_targets[s] = 0
                 else:
@@ -194,6 +201,16 @@ def replay(
                     )
                     pending_targets[s] = max(0, lots) * costs.lot_size
 
+        # A new scheduled decision supersedes outstanding orders. A retry
+        # uses today's price and equity, but only on the original side.
+        for symbol in list(retries):
+            if symbol not in rows:
+                continue
+            delta = pending_targets[symbol] - positions.get(symbol, 0)
+            if not delta or (delta > 0) != retries[symbol][1]:
+                del pending_targets[symbol]
+                del retries[symbol]
+        blocked_sale = False
         # Net once per symbol, sell existing holdings first. No intraday resale.
         changes = [
             (qty - positions.get(s, 0), s)
@@ -201,10 +218,12 @@ def replay(
             if qty != positions.get(s, 0) and s in rows
         ]
         for delta, s in sorted(changes, key=lambda pair: (pair[0] > 0, pair[1])):
+            weight = retries.pop(s)[0] if s in retries else pending_weights.get(s, 0.0)
             if weight_mode and delta > 0:
                 delta = (delta // costs.lot_size) * costs.lot_size
                 if not delta:
                     continue
+            requested = delta
             row = rows[s]
             buy = delta > 0
             opening = Decimal(str(row["open"]))
@@ -245,6 +264,15 @@ def replay(
             else:
                 status = "filled"
 
+            if retry_rejected and weight_mode and not row["delisted"]:
+                blocked = status in ("limit", "unavailable")
+                if blocked and not buy:
+                    blocked_sale = True
+                # Keep unfunded buys only while sale proceeds are pending.
+                if blocked or (
+                    blocked_sale and buy and (status == "cash" or delta < requested)
+                ):
+                    retries[s] = (weight, buy)
             filled = status == "filled"
             if filled:
                 new_pos = positions.get(s, 0) + delta
