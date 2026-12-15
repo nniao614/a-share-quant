@@ -17,3 +17,4 @@ jobs:
       - run: python -m unittest discover -s tests
       - run: python -m src.run --demo --out data/demo
       - run: python -m src.run_stocks --demo --out data/stocks
+      - run: python -m src.run_etf --demo --out data/etf-demo

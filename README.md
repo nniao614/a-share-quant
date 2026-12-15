@@ -6,23 +6,42 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| src/run.py、src/backtest_vec/index.py | 默认指数回测与绩效统计 |
-| src/data_pipeline、src/factors、src/backtest_event | 行情校验、示例因子、开盘撮合 |
-| configs、tests、.github/workflows | 交易参数、回归测试、持续集成 |
+| src/run_etf.py、src/factors/etf_rotation.py、src/backtest_vec/wfo.py | **Phase 1 主流程**：9 只核心场内 ETF 拉取、轮动策略与 WFO 样本外验证 |
+| src/data_pipeline、src/backtest_event | 行情校验（`bars.py`）、AKShare ETF 拉取（`etf_fetcher.py`）、事件撮合（`engine.py`）与绩效报告（`metrics.py`） |
+| src/run.py、src/backtest_vec/index.py | 单指数择时快速向量化实验 |
+| src/run_stocks.py | 旧版个股动量回放实验入口 |
+| configs、tests、.github/workflows | ETF 核心池（`universe_etf.yaml`）、费率配置（`etf_settings.yaml` / `settings.yaml`）、回归测试与 CI |
 | src/models、notebooks | 预留的训练与 Colab 目录 |
 
-本地回放只需 requirements-local.txt。requirements.txt 包含本地依赖和规划中的研究工具，完整研究环境尚未验证。架构和交易约束见 [AGENT.md](./AGENT.md)。
+本地回放只需 `requirements-local.txt`；拉取真实 ETF 行情需额外安装 `requirements-data.txt`（`akshare`）。完整研究环境见 `requirements.txt`。架构和交易约束见 [AGENT.md](./AGENT.md)。
 
 ## 目前可运行的功能
 
-本地日线回放原型，推荐 Python 3.12。在仓库根目录运行以下命令，无需联网下载行情、配置密钥或安装 GPU 依赖。
+推荐 Python 3.11+。在仓库根目录运行以下命令即可离线运行全套单元测试与 3 个演示入口：
 
 ```bash
-python3.12 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-local.txt
 python -m unittest discover -s tests
+python -m src.run_etf --demo --out data/etf-demo
 python -m src.run --demo --out data/index-demo
+```
+
+### Phase 1 主流程 · 场内 ETF 核心池轮动与 WFO
+
+面向中小资金的 A 股场内 ETF 量化（`configs/universe_etf.yaml` 默认包含沪深300、中证500、中证1000、创业板、科创50、红利 + 黄金、国债、十年国债共 9 只高流动性 ETF），按 **0.001 元（3 位小数）** 报价、**免印花税（`sell_tax=0`）**、100 股整数倍按权重下单，并严格执行 T 日收盘信号 -> T+1 日开盘成交与除权分红/拆分结算。
+
+```bash
+# 1) 安装数据依赖并拉取真实 ETF 日线（存入 data/，不提交 Git）
+python -m pip install -r requirements-data.txt
+python -m src.run_etf --fetch --out data/etf_bars.parquet
+
+# 2) 运行轮动基线回测（默认 20 日动量 + 20 日均线过滤 + 5 日调仓，输出对比沪深300基准）
+python -m src.run_etf --input data/etf_bars.parquet --out data/etf_baseline
+
+# 3) 运行 Walk-Forward Optimization (WFO) 滚动样本外拼接验证
+python -m src.run_etf --input data/etf_bars.parquet --wfo --out data/etf_wfo
 ```
 
 ### 当前默认流程 · 单指数择时

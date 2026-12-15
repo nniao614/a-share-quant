@@ -5,14 +5,22 @@
 `本地数据清洗 (Parquet/DuckDB)` -> `Colab GPU 因子挖掘与模型训练` -> `向量化快筛与 WFO 参数寻优 (VectorBT + Optuna)` -> `本地事件驱动精测 (Hikyuu / VN.PY)`。
 
 ### 目录结构规范
-- `configs/`：全局配置（股票池、手续费、WFO 窗口切分、Drive 同步路径）
+- `configs/`：全局配置（费率 `settings.yaml` / `etf_settings.yaml`、ETF 核心池 `universe_etf.yaml`、WFO 窗口切分）
 - `data/`：本地 Parquet 数据缓存（**严禁提交至 Git**）
-- `src/data_pipeline/`：AKShare / BaoStock 数据拉取、清洗与复权处理
-- `src/factors/`：因子计算（Polars/NumPy 向量化）、RankIC/ICIR 评估与相关性去重
-- `src/models/`：LightGBM / CatBoost / 遗传规划模型定义与滚动训练逻辑
-- `src/backtest_vec/`：VectorBT 向量化回测与 Optuna 滚动前向优化（WFO）
-- `src/backtest_event/`：A 股事件驱动精测（Hikyuu/VN.PY 适配层）
-- `notebooks/`：专供 Google Colab (L4/A100 GPU) 运行的训练与寻优 Notebook
+- `src/data_pipeline/`：行情校验（`bars.py`）、AKShare ETF 数据拉取与复权处理（`etf_fetcher.py`）
+- `src/factors/`：因子/信号计算（如 `etf_rotation.py`、`momentum.py`），严格因果无前视
+- `src/models/`：预留 LightGBM / CatBoost 等机器学习模型
+- `src/backtest_vec/`：单指数向量化回测（`index.py`）与滚动前向优化（`wfo.py`）
+- `src/backtest_event/`：A 股事件驱动精测（`engine.py`、`metrics.py`）
+- `notebooks/`：预留 Google Colab (L4/A100 GPU) 训练与寻优 Notebook
+
+## 1.1 Phase 1 定位：场内 ETF 核心池量化
+当前阶段优先落地 **A 股场内 ETF 量化**（宽基 + 红利 + 黄金 + 国债核心池），本地秒级完成拉取、轮动/择时、WFO 样本外验证与事件精测：
+- **最小报价单位**：场内 ETF 按 **0.001 元（3 位小数）** 报价；个股按 0.01 元（2 位小数）。
+- **交易成本**：场内 ETF **免印花税（`sell_tax = 0.0`）**，默认佣金万 1（最低 5 元，免五券商可设为 `0`），滑点至少 `0.1%`。
+- **涨跌停限制**：主板/红利/黄金/国债 ETF 为 10%，创业板（2020-08-24 起）/科创板 ETF 为 20%；支持无涨跌停日（`upper`/`lower` 可为空）。
+- **T+1 / T+0 制度**：境内股票型 ETF 为 T+1（当日买入次日可卖）；黄金、国债、跨境 ETF 支持 T+0（当前日线事件引擎按次日开盘统一调仓，天然满足 T+1 约束）。
+- **稀疏面板**：不同 ETF 上市日期不同，校验层与引擎支持稀疏面板，**严禁在上市日前填充伪造行情**。
 
 ## 2. 算力与环境分工（严禁混淆）
 - **本地环境 (CPU)**：负责数据拉取、DuckDB 查询、事件驱动精测、实盘信号生成。

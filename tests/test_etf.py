@@ -1,0 +1,215 @@
+import unittest
+from dataclasses import replace
+from datetime import date, timedelta
+from math import sin
+
+import polars as pl
+import yaml
+
+from src.backtest_event.engine import Costs, replay
+from src.backtest_event.metrics import compute_metrics
+from src.backtest_vec.wfo import run_wfo
+from src.data_pipeline.bars import validate
+from src.factors.etf_rotation import etf_rotation_weights
+from src.run_etf import DEFAULT_CONFIG, demo
+
+
+def _synthetic_etf_panel(n_days: int = 120) -> pl.DataFrame:
+    start = date(2023, 1, 2)
+    days = [start + timedelta(days=i) for i in range(int(n_days * 1.5)) if i % 7 < 5][
+        :n_days
+    ]
+    rows = []
+    specs = [
+        ("510300", "risk", 0, 0.0015, 0.015),
+        ("510500", "risk", 0, -0.0010, 0.015),
+        ("518880", "defensive", 0, 0.0008, 0.004),
+    ]
+    for symbol, role, offset, drift, amp in specs:
+        prev = 3.000
+        for i in range(offset, len(days)):
+            open_px = round(prev, 3)
+            close_px = round(max(0.500, prev * (1.0 + drift + amp * sin(i / 5.0))), 3)
+            upper = None if i == offset else round(prev * 1.10, 3)
+            lower = None if i == offset else round(prev * 0.90, 3)
+            if upper is not None and lower is not None:
+                open_px = min(max(open_px, lower), upper)
+                close_px = min(max(close_px, lower), upper)
+            rows.append(
+                (
+                    days[i],
+                    symbol,
+                    False,
+                    False,
+                    False,
+                    open_px,
+                    close_px,
+                    close_px,
+                    upper,
+                    lower,
+                    1.0,
+                    role,
+                    "broad",
+                )
+            )
+            prev = close_px
+    return pl.DataFrame(
+        rows,
+        schema={
+            "date": pl.Date,
+            "symbol": pl.String,
+            "suspended": pl.Boolean,
+            "is_st": pl.Boolean,
+            "delisted": pl.Boolean,
+            "open": pl.Float64,
+            "close": pl.Float64,
+            "hfq_close": pl.Float64,
+            "upper": pl.Float64,
+            "lower": pl.Float64,
+            "adj_factor": pl.Float64,
+            "role": pl.String,
+            "category": pl.String,
+        },
+        orient="row",
+    )
+
+
+class EtfTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.costs = Costs(**yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf8")))
+
+    def test_three_decimal_ticks_and_sparse_nullable_limits(self):
+        panel = validate(demo(), price_decimals=3, require_dense=False)
+        self.assertGreater(panel["upper"].null_count(), 0)
+        self.assertEqual(
+            panel.filter(pl.col("symbol") == "510500").height,
+            panel.filter(pl.col("symbol") == "510300").height - 25,
+        )
+        bad = demo().with_columns(
+            pl.when(pl.col("symbol") == "510300")
+            .then(3.8545)
+            .otherwise(pl.col("open"))
+            .alias("open")
+        )
+        with self.assertRaisesRegex(ValueError, "3 decimals"):
+            validate(bad, price_decimals=3, require_dense=False)
+
+    def test_zero_tax_weight_sizing_and_minimum_fee(self):
+        days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        df = pl.DataFrame(
+            {
+                "date": days * 2,
+                "symbol": ["510300"] * 3 + ["518880"] * 3,
+                "suspended": [False] * 6,
+                "is_st": [False] * 6,
+                "delisted": [False] * 6,
+                "open": [3.500, 3.500, 3.600, 5.000, 5.000, 5.000],
+                "close": [3.500, 3.550, 3.600, 5.000, 5.000, 5.000],
+                "hfq_close": [3.500, 3.550, 3.600, 5.000, 5.000, 5.000],
+                "upper": [None, 3.850, 3.905, None, 5.500, 5.500],
+                "lower": [None, 3.150, 3.195, None, 4.500, 4.500],
+                "adj_factor": [1.0] * 6,
+                "target_weight": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            }
+        )
+        eq, orders = replay(df, replace(self.costs, initial_cash=10000, minimum_fee=0))
+        self.assertEqual(orders["tax"].to_list(), [0.0, 0.0, 0.0])
+        self.assertEqual(orders["status"].to_list(), ["filled", "filled", "filled"])
+        # Day 1 buys 510300 at 3.500 * 1.001 = 3.5035; 10000 / (3.5035 * 1.0001) -> 2800 shares
+        self.assertEqual(orders["delta"][0], 2800)
+        # Day 2 sells 510300 first then buys 518880
+        self.assertEqual(orders["symbol"].to_list(), ["510300", "510300", "518880"])
+        self.assertGreater(eq["equity"][-1], 10000.0)
+
+    def test_dividend_and_consolidation_adjustment(self):
+        days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        # Day 1 cash dividend (adj_factor 1.0 -> 1.02), Day 2 consolidation (1.02 -> 0.51)
+        df = pl.DataFrame(
+            {
+                "date": days,
+                "symbol": ["512100"] * 3,
+                "suspended": [False] * 3,
+                "is_st": [False] * 3,
+                "delisted": [False] * 3,
+                "open": [1.000, 0.980, 2.000],
+                "close": [1.000, 0.990, 2.020],
+                "hfq_close": [1.000, 0.990 * 1.02, 2.020 * 0.51],
+                "upper": [None, 1.078, 2.178],
+                "lower": [None, 0.882, 1.782],
+                "adj_factor": [1.0, 1.02, 0.51],
+                "target_weight": [1.0, 1.0, 1.0],
+            }
+        )
+        eq, orders = replay(df, replace(self.costs, initial_cash=10000, minimum_fee=0))
+        self.assertEqual(orders["status"].to_list(), ["filled", "filled"])
+        # Day 1 buys 10100 shares; Day 2 consolidation halves to 5050 and trims odd 50 shares
+        self.assertEqual(orders["delta"].to_list(), [10100, -50])
+        self.assertGreater(eq["equity"][-1], 10000.0)
+
+    def test_rotation_prefix_invariance_and_defensive_fallback(self):
+        panel = validate(demo(), price_decimals=3, require_dense=False)
+        full = etf_rotation_weights(panel, momentum_window=10, ma_window=10, top_k=1)
+        first_30_dates = panel["date"].unique().sort().head(30).to_list()
+        prefix_in = panel.filter(pl.col("date").is_in(first_30_dates))
+        prefix_out = etf_rotation_weights(
+            prefix_in, momentum_window=10, ma_window=10, top_k=1
+        )
+        self.assertTrue(
+            full.filter(pl.col("date").is_in(first_30_dates)).equals(prefix_out)
+        )
+
+        # Force negative drift for all risk ETFs, positive for defensive -> should pick 518880
+        days = [date(2024, 1, 2) + timedelta(days=i) for i in range(40)]
+        rows = []
+        for idx, d in enumerate(days):
+            for sym, role, px in [
+                ("510300", "risk", round(4.000 - 0.02 * idx, 3)),
+                ("518880", "defensive", round(4.000 + 0.02 * idx, 3)),
+            ]:
+                rows.append(
+                    (
+                        d,
+                        sym,
+                        False,
+                        False,
+                        False,
+                        px,
+                        px,
+                        px,
+                        None if idx == 0 else round(px * 1.15, 3),
+                        None if idx == 0 else round(px * 0.85, 3),
+                        1.0,
+                        role,
+                        "broad",
+                    )
+                )
+        neg_panel = pl.DataFrame(
+            rows,
+            schema=panel.schema,
+            orient="row",
+        )
+        sig = etf_rotation_weights(
+            neg_panel, momentum_window=5, ma_window=5, top_k=1, rebalance_days=5
+        )
+        tail = sig.filter(pl.col("date") == days[-1])
+        w_map = dict(zip(tail["symbol"].to_list(), tail["target_weight"].to_list()))
+        self.assertEqual(w_map["510300"], 0.0)
+        self.assertEqual(w_map["518880"], 1.0)
+
+    def test_metrics_and_wfo_on_synthetic_panel(self):
+        panel = validate(_synthetic_etf_panel(120), price_decimals=3, require_dense=False)
+        eq, orders, folds = run_wfo(
+            panel,
+            self.costs,
+            train_days=40,
+            test_days=25,
+            momentum_windows=(5, 10),
+            ma_windows=(10,),
+            top_ks=(1,),
+            rebalance_days=5,
+        )
+        self.assertGreaterEqual(len(folds), 3)
+        self.assertEqual(eq.height, 80)
+        m = compute_metrics(eq, orders, benchmark_bars=panel, benchmark_symbol="510300")
+        self.assertIsNotNone(m["benchmark_total_return"])
+        self.assertIsNotNone(m["excess_return"])

@@ -1,0 +1,59 @@
+start_date: "2016-01-01"
+benchmark: "510300"
+etfs:
+  - symbol: "510300"
+    name: "沪深300ETF"
+    role: "risk"
+    category: "broad"
+    limit_pct: 0.10
+    t_plus: 1
+  - symbol: "510500"
+    name: "中证500ETF"
+    role: "risk"
+    category: "broad"
+    limit_pct: 0.10
+    t_plus: 1
+  - symbol: "512100"
+    name: "中证1000ETF"
+    role: "risk"
+    category: "broad"
+    limit_pct: 0.10
+    t_plus: 1
+  - symbol: "159915"
+    name: "创业板ETF"
+    role: "risk"
+    category: "broad"
+    limit_pct: 0.20
+    limit_change_date: "2020-08-24"
+    limit_pct_before: 0.10
+    t_plus: 1
+  - symbol: "588000"
+    name: "科创50ETF"
+    role: "risk"
+    category: "broad"
+    limit_pct: 0.20
+    t_plus: 1
+  - symbol: "510880"
+    name: "红利ETF"
+    role: "risk"
+    category: "style"
+    limit_pct: 0.10
+    t_plus: 1
+  - symbol: "518880"
+    name: "黄金ETF"
+    role: "defensive"
+    category: "commodity"
+    limit_pct: 0.10
+    t_plus: 0
+  - symbol: "511010"
+    name: "国债ETF"
+    role: "defensive"
+    category: "bond"
+    limit_pct: 0.10
+    t_plus: 0
+  - symbol: "511260"
+    name: "十年国债ETF"
+    role: "defensive"
+    category: "bond"
+    limit_pct: 0.10
+    t_plus: 0

@@ -1,0 +1,8 @@
+initial_cash: 100000
+commission: 0.0001
+minimum_fee: 5
+sell_tax: 0.0
+slippage: 0.001
+lot_size: 100
+price_decimals: 3
+benchmark: "510300"
