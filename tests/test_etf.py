@@ -290,3 +290,20 @@ class EtfTests(unittest.TestCase):
         self.assertEqual(_limit_price(1.005 * 1.1), 1.106)
         with self.assertRaises(ValueError):
             _parse_actions("error", "shTEST")
+
+    def test_zero_volume_verification(self):
+        from io import BytesIO
+        from unittest.mock import patch
+
+        from src.data_pipeline.etf_fetcher import _confirm_trading
+
+        payload = (
+            b'{"data":{"szTEST":{"day":[["2024-11-01","2.1","2","2.2","1.9","10"]]}}}'
+        )
+        with patch(
+            "src.data_pipeline.etf_fetcher.urlopen",
+            side_effect=lambda *args, **kwargs: BytesIO(payload),
+        ):
+            _confirm_trading("szTEST", date(2024, 11, 1), 2.1, 2.0)
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                _confirm_trading("szTEST", date(2024, 11, 1), 2.1, 1.99)

@@ -96,6 +96,21 @@ def _fetch_actions(symbol: str) -> list[tuple[date, float, float]]:
         return _parse_actions(response.read().decode("utf-8"), symbol)
 
 
+def _confirm_trading(symbol: str, day: date, opening: float, close: float) -> None:
+    """Check inconsistent zero-volume bars without mixing providers' volume units."""
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,{day},{day},20,"
+    with urlopen(url, timeout=20) as response:
+        rows = json.load(response)["data"][symbol]["day"]
+    if not any(
+        row[0] == day.isoformat()
+        and float(row[1]) == opening
+        and float(row[2]) == close
+        and float(row[5]) > 0
+        for row in rows
+    ):
+        raise ValueError(f"{symbol} {day}: conflicting zero-volume bar")
+
+
 def _build_single_etf_frame(
     ak: Any,
     meta: dict[str, Any],
@@ -134,6 +149,17 @@ def _build_single_etf_frame(
     amounts = [float(x) for x in raw_pd["amount"].tolist()]
 
     n = len(dates)
+    suspended = []
+    for i, volume in enumerate(volumes):
+        if not isfinite(volume) or volume < 0:
+            raise ValueError(f"{symbol} {dates[i]}: invalid volume")
+        if volume == 0 and (opens[i] != closes[i] or highs[i] != lows[i]):
+            _retry_call(_confirm_trading, sina_sym, dates[i], opens[i], closes[i])
+            volumes[i] = None
+            amounts[i] = None
+            suspended.append(False)
+        else:
+            suspended.append(volume == 0)
     adj_factors = [1.0] * n
     uppers: list[float | None] = [None] * n
     lowers: list[float | None] = [None] * n
@@ -169,7 +195,7 @@ def _build_single_etf_frame(
         if (
             lo > 0
             and lo < up
-            and (volumes[i] <= 0 or (lo <= opens[i] <= up and lo <= closes[i] <= up))
+            and (suspended[i] or (lo <= opens[i] <= up and lo <= closes[i] <= up))
         ):
             uppers[i] = up
             lowers[i] = lo
@@ -179,7 +205,6 @@ def _build_single_etf_frame(
             )
 
     hfq_closes = [closes[i] * adj_factors[i] for i in range(n)]
-    suspended = [v <= 0.0 for v in volumes]
     role = str(meta.get("role", "risk"))
     category = str(meta.get("category", "broad"))
 
