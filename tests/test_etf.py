@@ -137,6 +137,7 @@ class EtfTests(unittest.TestCase):
                 "upper": [None, 1.078, 2.178],
                 "lower": [None, 0.882, 1.782],
                 "adj_factor": [1.0, 1.02, 0.51],
+                "split_ratio": [1.0, 1.0, 0.5],
                 "target_weight": [1.0, 1.0, 1.0],
             }
         )
@@ -185,7 +186,7 @@ class EtfTests(unittest.TestCase):
                 )
         neg_panel = pl.DataFrame(
             rows,
-            schema=panel.schema,
+            schema=panel.drop("cash_dividend").schema,
             orient="row",
         )
         sig = etf_rotation_weights(
@@ -197,7 +198,9 @@ class EtfTests(unittest.TestCase):
         self.assertEqual(w_map["518880"], 1.0)
 
     def test_metrics_and_wfo_on_synthetic_panel(self):
-        panel = validate(_synthetic_etf_panel(120), price_decimals=3, require_dense=False)
+        panel = validate(
+            _synthetic_etf_panel(120), price_decimals=3, require_dense=False
+        )
         eq, orders, folds = run_wfo(
             panel,
             self.costs,
@@ -213,3 +216,77 @@ class EtfTests(unittest.TestCase):
         m = compute_metrics(eq, orders, benchmark_bars=panel, benchmark_symbol="510300")
         self.assertIsNotNone(m["benchmark_total_return"])
         self.assertIsNotNone(m["excess_return"])
+
+    def test_wfo_continuous_ledger_and_first_open(self):
+        bars = _synthetic_etf_panel(72).filter(pl.col("symbol") == "510300")
+        params = {
+            "train_days": 36,
+            "momentum_windows": (5,),
+            "ma_windows": (0,),
+            "top_ks": (1,),
+            "rebalance_days": 4,
+        }
+        eq, orders, folds = run_wfo(bars, self.costs, test_days=7, **params)
+        long_eq, long_orders, _ = run_wfo(bars, self.costs, test_days=36, **params)
+        self.assertTrue(eq.equals(long_eq))
+        self.assertTrue(orders.equals(long_orders))
+        self.assertEqual(eq.height, 36)
+        self.assertEqual(orders["date"][0], bars["date"][36])
+        self.assertTrue(
+            set(orders["date"]).issubset(set(bars["date"].to_list()[36::4]))
+        )
+        factor = 1.0
+        for fold in folds:
+            factor *= 1 + fold["oos_total_return"]
+        m = compute_metrics(eq, orders)
+        self.assertAlmostEqual(
+            factor, eq["equity"][-1] / float(self.costs.initial_cash)
+        )
+        self.assertAlmostEqual(m["total_return"], factor - 1)
+
+    def test_cash_dividend_and_missing_held_quote(self):
+        bars = _synthetic_etf_panel(4)
+        risk = pl.col("symbol") == "510300"
+        event = risk & (pl.col("date") == bars["date"][2])
+        bars = bars.with_columns(
+            target_weight=risk.cast(pl.Float64),
+            rebalance=pl.col("date") == bars["date"][0],
+        )
+        eq, orders = replay(bars, self.costs)
+        adjusted, _ = replay(
+            bars.with_columns(cash_dividend=pl.when(event).then(0.02).otherwise(0.0)),
+            self.costs,
+        )
+        self.assertEqual(orders.height, 1)
+        self.assertAlmostEqual(
+            adjusted["cash"][2] - eq["cash"][2], orders["delta"][0] * 0.02
+        )
+        with self.assertRaisesRegex(ValueError, "missing held"):
+            replay(bars.filter(~event), self.costs)
+
+    def test_invalid_factor_and_partial_benchmark(self):
+        bars = _synthetic_etf_panel(20)
+        with self.assertRaisesRegex(ValueError, "adj_factor"):
+            validate(
+                bars.with_columns(adj_factor=0.0), require_dense=False, price_decimals=3
+            )
+        eq, orders = replay(etf_rotation_weights(bars), self.costs)
+        self.assertIsNone(
+            compute_metrics(eq, orders, benchmark_bars=bars.slice(1))["excess_return"]
+        )
+
+    def test_share_events_and_limit_rounding(self):
+        from src.data_pipeline.etf_fetcher import _limit_price, _parse_actions
+
+        payload = (
+            'var shTESThfq={"total":3,"data":['
+            '{"d":"2022-09-05","f":"1","s":"0.36555","u":"0"},'
+            '{"d":"2024-01-10","f":"1","s":"0.36555","u":"0.037"},'
+            '{"d":"1900-01-01","f":"1","s":"1","u":"0"}]}; /* signature */'
+        )
+        events = _parse_actions(payload, "shTEST")
+        self.assertEqual(events[1], (date(2022, 9, 5), 0.0, 0.36555))
+        self.assertEqual(events[2], (date(2024, 1, 10), 0.037, 1.0))
+        self.assertEqual(_limit_price(1.005 * 1.1), 1.106)
+        with self.assertRaises(ValueError):
+            _parse_actions("error", "shTEST")

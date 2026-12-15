@@ -2,49 +2,27 @@
 
 from __future__ import annotations
 
-import logging
-import os
+import json
 import time
-from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from math import isfinite
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+from urllib.request import urlopen
 
 import polars as pl
 import yaml
 
 from src.data_pipeline.bars import validate
 
-logger = logging.getLogger(__name__)
 
-
-@contextmanager
-def _no_proxy_env() -> Iterator[None]:
-    """Temporarily bypass local HTTP proxies for domestic market-data hosts."""
-    keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-    saved = {k: os.environ.get(k) for k in keys}
-    saved_no = os.environ.get("NO_PROXY")
-    saved_no_lower = os.environ.get("no_proxy")
-    try:
-        for k in keys:
-            os.environ.pop(k, None)
-        os.environ["NO_PROXY"] = "*"
-        os.environ["no_proxy"] = "*"
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        if saved_no is None:
-            os.environ.pop("NO_PROXY", None)
-        else:
-            os.environ["NO_PROXY"] = saved_no
-        if saved_no_lower is None:
-            os.environ.pop("no_proxy", None)
-        else:
-            os.environ["no_proxy"] = saved_no_lower
+def _limit_price(value: float) -> float:
+    return float(
+        Decimal(str(round(value, 10))).quantize(
+            Decimal("0.001"), rounding=ROUND_HALF_UP
+        )
+    )
 
 
 def _sina_symbol(symbol: str) -> str:
@@ -64,9 +42,8 @@ def _retry_call(fn: Any, *args: Any, retries: int = 3, **kwargs: Any) -> Any:
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
-            with _no_proxy_env():
-                return fn(*args, **kwargs)
-        except Exception as exc:  # pragma: no cover - network retry path
+            return fn(*args, **kwargs)
+        except (OSError, ValueError, TimeoutError) as exc:
             last_err = exc
             if attempt < retries - 1:
                 time.sleep(1.0 * (attempt + 1))
@@ -83,48 +60,40 @@ def _limit_pct_for_date(meta: dict[str, Any], d: date) -> float:
     return float(meta.get("limit_pct", 0.10))
 
 
-def _compute_split_ratio(
-    ak: Any, symbol: str, prev_date: date, curr_date: date, prev_close: float
-) -> float | None:
-    try:
-        nav = _retry_call(
-            ak.fund_exchange_nav_hist_em,
-            fund=symbol,
-            start_date=(prev_date - timedelta(days=5)).strftime("%Y%m%d"),
-            end_date=curr_date.strftime("%Y%m%d"),
+def _parse_actions(text: str, symbol: str) -> list[tuple[date, float, float]]:
+    """Read cumulative share and dividend events, ignoring trailing JS comments."""
+    header, _, payload = text.partition("=")
+    if header.strip() != f"var {symbol}hfq":
+        raise ValueError(f"{symbol}: unexpected adjustment response")
+    data, _ = json.JSONDecoder().raw_decode(payload.lstrip())
+    rows = sorted(data["data"], key=lambda r: r["d"])
+    if not rows or len(rows) != int(data["total"]) or rows[0]["d"] != "1900-01-01":
+        raise ValueError(f"{symbol}: incomplete adjustment history")
+    events = []
+    prev_units = 1.0
+    prev_cash = 0.0
+    for row in rows:
+        units, cash = float(row["s"]), float(row["u"])
+        if (
+            not isfinite(units)
+            or units <= 0
+            or not isfinite(cash)
+            or cash < prev_cash
+            or float(row["f"]) != 1
+        ):
+            raise ValueError(f"{symbol}: unsupported adjustment event {row}")
+        events.append(
+            (_to_date(row["d"]), round(cash - prev_cash, 8), units / prev_units)
         )
-    except Exception as exc:  # pragma: no cover - network path
-        logger.warning("%s %s: NAV lookup failed on gap: %s", symbol, curr_date, exc)
-        return None
-    if nav is None or nav.empty:
-        return None
-    nav = nav.copy()
-    nav["_d"] = nav["净值日期"].apply(_to_date)
-    nav = nav.sort_values("_d").reset_index(drop=True)
-    prior_candidates = nav[nav["_d"] <= prev_date]
-    curr_rows = nav[nav["_d"] == curr_date]
-    if prior_candidates.empty or curr_rows.empty:
-        return None
-    # Pick the latest prior NAV row still matching exchange prev_close (handles T-1 NAV ex-date).
-    prev_row = prior_candidates.iloc[-1]
-    if abs(float(prev_row["单位净值"]) / prev_close - 1.0) > 0.03:
-        matched = prior_candidates[
-            (prior_candidates["单位净值"].astype(float) / prev_close - 1.0).abs() <= 0.03
-        ]
-        if not matched.empty:
-            prev_row = matched.iloc[-1]
-    ref_prev_date = prev_row["_d"]
-    unit_prev = float(prev_row["单位净值"])
-    unit_curr = float(curr_rows.iloc[0]["单位净值"])
-    between = nav[(nav["_d"] > ref_prev_date) & (nav["_d"] <= curr_date)]
-    if unit_prev <= 0 or unit_curr <= 0 or between.empty:
-        return None
-    growth = 1.0
-    for val in between["日增长率"]:
-        if val is None or str(val).strip() == "":
-            continue
-        growth *= 1.0 + float(val) / 100.0
-    return (unit_prev * growth) / unit_curr
+        prev_cash, prev_units = cash, units
+    return events
+
+
+def _fetch_actions(symbol: str) -> list[tuple[date, float, float]]:
+    # AKShare's dividend helper discards the cumulative units column.
+    url = f"https://finance.sina.com.cn/realstock/company/{symbol}/hfq.js"
+    with urlopen(url, timeout=20) as response:
+        return _parse_actions(response.read().decode("utf-8"), symbol)
 
 
 def _build_single_etf_frame(
@@ -149,22 +118,12 @@ def _build_single_etf_frame(
     if raw_pd.empty:
         raise ValueError(f"no bars in requested date range for {symbol}")
 
-    inc_divs: list[tuple[date, float]] = []
-    try:
-        div_pd = _retry_call(ak.fund_etf_dividend_sina, symbol=sina_sym)
-        if div_pd is not None and not div_pd.empty:
-            div_pd = div_pd.copy()
-            div_pd["date"] = div_pd["日期"].apply(_to_date)
-            div_pd["cum"] = div_pd["累计分红"].astype(float)
-            div_pd = div_pd.sort_values("date").reset_index(drop=True)
-            prev_cum = 0.0
-            for _, r in div_pd.iterrows():
-                delta = round(float(r["cum"]) - prev_cum, 6)
-                prev_cum = float(r["cum"])
-                if delta > 0:
-                    inc_divs.append((r["date"], delta))
-    except Exception as exc:  # pragma: no cover - defensive fallback
-        logger.warning("%s: dividend lookup skipped (%s)", symbol, exc)
+    events = _retry_call(_fetch_actions, sina_sym)
+    overrides = meta.get("split_effective_dates", {})
+    events = sorted(
+        (_to_date(overrides.get(d.isoformat(), d)) if ratio != 1 else d, cash, ratio)
+        for d, cash, ratio in events
+    )
 
     dates = raw_pd["date"].tolist()
     opens = [round(float(x), 3) for x in raw_pd["open"].tolist()]
@@ -179,61 +138,44 @@ def _build_single_etf_frame(
     uppers: list[float | None] = [None] * n
     lowers: list[float | None] = [None] * n
 
+    dividends = [0.0] * n
+    splits = [1.0] * n
     div_idx = 0
-    while div_idx < len(inc_divs) and inc_divs[div_idx][0] <= dates[0]:
+    while div_idx < len(events) and events[div_idx][0] <= dates[0]:
         div_idx += 1
 
     for i in range(1, n):
         curr_d = dates[i]
-        prev_d = dates[i - 1]
         factor = adj_factors[i - 1]
 
         day_div = 0.0
-        while div_idx < len(inc_divs) and inc_divs[div_idx][0] <= curr_d:
-            day_div += inc_divs[div_idx][1]
+        while div_idx < len(events) and events[div_idx][0] <= curr_d:
+            day_div += events[div_idx][1]
+            splits[i] *= events[div_idx][2]
             div_idx += 1
 
         pct = _limit_pct_for_date(meta, curr_d)
         if day_div > 0.0:
-            ex_ref = max(closes[i - 1] - day_div, 1e-6)
+            dividends[i] = day_div
+            ex_ref = closes[i - 1] - day_div
+            if ex_ref <= 0:
+                raise ValueError(f"{symbol} {curr_d}: invalid dividend")
             factor *= closes[i - 1] / ex_ref
-        elif closes[i - 1] > 0 and (
-            opens[i] < round(closes[i - 1] * (1.0 - pct), 3)
-            or opens[i] > round(closes[i - 1] * (1.0 + pct), 3)
-        ):
-            split_ratio = _compute_split_ratio(ak, symbol, prev_d, curr_d, closes[i - 1])
-            if split_ratio is not None and split_ratio > 0:
-                factor *= split_ratio
-                logger.info(
-                    "%s %s: detected split/consolidation ratio=%.6f",
-                    symbol,
-                    curr_d,
-                    split_ratio,
-                )
-
+        factor *= splits[i]
         adj_factors[i] = factor
         ref_prev = closes[i - 1] * (adj_factors[i - 1] / factor)
-        up = round(ref_prev * (1.0 + pct), 3)
-        lo = round(ref_prev * (1.0 - pct), 3)
+        up = _limit_price(ref_prev * (1.0 + pct))
+        lo = _limit_price(ref_prev * (1.0 - pct))
         if (
             lo > 0
             and lo < up
-            and (
-                volumes[i] <= 0
-                or (lo <= opens[i] <= up and lo <= closes[i] <= up)
-            )
+            and (volumes[i] <= 0 or (lo <= opens[i] <= up and lo <= closes[i] <= up))
         ):
             uppers[i] = up
             lowers[i] = lo
         else:
-            logger.warning(
-                "%s %s: leaving limits null (open=%.3f close=%.3f bounds=[%.3f, %.3f])",
-                symbol,
-                curr_d,
-                opens[i],
-                closes[i],
-                lo,
-                up,
+            raise ValueError(
+                f"{symbol} {curr_d}: verify corporate actions and price limits [{lo}, {up}]"
             )
 
     hfq_closes = [closes[i] * adj_factors[i] for i in range(n)]
@@ -258,6 +200,8 @@ def _build_single_etf_frame(
             "volume": volumes,
             "amount": amounts,
             "adj_factor": adj_factors,
+            "cash_dividend": dividends,
+            "split_ratio": splits,
             "role": [role] * n,
             "category": [category] * n,
         },
@@ -277,6 +221,8 @@ def _build_single_etf_frame(
             "volume": pl.Float64,
             "amount": pl.Float64,
             "adj_factor": pl.Float64,
+            "cash_dividend": pl.Float64,
+            "split_ratio": pl.Float64,
             "role": pl.String,
             "category": pl.String,
         },
@@ -295,9 +241,37 @@ def fetch_etf_universe(
     start_d = _to_date(start_date or cfg.get("start_date", "2016-01-01"))
     end_d = _to_date(end_date) if end_date else None
 
-    frames = [
-        _build_single_etf_frame(ak, item, start_d, end_d)
-        for item in cfg["etfs"]
-    ]
-    panel = pl.concat(frames)
+    frames = [_build_single_etf_frame(ak, item, start_d, end_d) for item in cfg["etfs"]]
+    # Only explicitly reviewed, interior no-quote dates may use prior marks.
+    # Never extend a history before listing or beyond the final observation.
+    sessions = set(pl.concat(frames)["date"])
+    marked = []
+    for frame, item in zip(frames, cfg["etfs"], strict=True):
+        frame = frame.with_columns(no_quote=pl.lit(False))
+        dates = set(frame["date"])
+        for raw in item.get("no_quote_dates", []):
+            d = _to_date(raw)
+            if d in dates or d not in sessions or not min(dates) < d < max(dates):
+                continue
+            mark = (
+                frame.filter(pl.col("date") < d)
+                .tail(1)
+                .with_columns(
+                    date=pl.lit(d),
+                    open=pl.col("close"),
+                    high=pl.col("close"),
+                    low=pl.col("close"),
+                    volume=pl.lit(0.0),
+                    amount=pl.lit(0.0),
+                    cash_dividend=pl.lit(0.0),
+                    split_ratio=pl.lit(1.0),
+                    suspended=pl.lit(True),
+                    no_quote=pl.lit(True),
+                    upper=pl.lit(None, dtype=pl.Float64),
+                    lower=pl.lit(None, dtype=pl.Float64),
+                )
+            )
+            marked.append(mark)
+        marked.append(frame)
+    panel = pl.concat(marked)
     return validate(panel, price_decimals=3, require_dense=False)

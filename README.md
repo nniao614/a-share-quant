@@ -6,7 +6,7 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| src/run_etf.py、src/factors/etf_rotation.py、src/backtest_vec/wfo.py | **Phase 1 主流程**：9 只核心场内 ETF 拉取、轮动策略与 WFO 样本外验证 |
+| src/run_etf.py、src/factors/etf_rotation.py、src/backtest_vec/wfo.py | **ETF 实验流程**：9 只核心场内 ETF 拉取、轮动策略与 WFO 样本外验证 |
 | src/data_pipeline、src/backtest_event | 行情校验（`bars.py`）、AKShare ETF 拉取（`etf_fetcher.py`）、事件撮合（`engine.py`）与绩效报告（`metrics.py`） |
 | src/run.py、src/backtest_vec/index.py | 单指数择时快速向量化实验 |
 | src/run_stocks.py | 旧版个股动量回放实验入口 |
@@ -28,9 +28,9 @@ python -m src.run_etf --demo --out data/etf-demo
 python -m src.run --demo --out data/index-demo
 ```
 
-### Phase 1 主流程 · 场内 ETF 核心池轮动与 WFO
+### 可选实验流程 · 场内 ETF 核心池轮动与 WFO
 
-面向中小资金的 A 股场内 ETF 量化（`configs/universe_etf.yaml` 默认包含沪深300、中证500、中证1000、创业板、科创50、红利 + 黄金、国债、十年国债共 9 只高流动性 ETF），按 **0.001 元（3 位小数）** 报价、**免印花税（`sell_tax=0`）**、100 股整数倍按权重下单，并严格执行 T 日收盘信号 -> T+1 日开盘成交与除权分红/拆分结算。
+面向中小资金的 A 股场内 ETF 量化（`configs/universe_etf.yaml` 默认包含沪深300、中证500、中证1000、创业板、科创50、红利 + 黄金、国债、十年国债共 9 只高流动性 ETF），按 **0.001 元（3 位小数）** 报价、**免印花税（`sell_tax=0`）**、100 股整数倍按权重下单，T 日收盘决策，下一交易日开盘模拟调仓。
 
 ```bash
 # 1) 安装数据依赖并拉取真实 ETF 日线（存入 data/，不提交 Git）
@@ -43,6 +43,10 @@ python -m src.run_etf --input data/etf_bars.parquet --out data/etf_baseline
 # 3) 运行 Walk-Forward Optimization (WFO) 滚动样本外拼接验证
 python -m src.run_etf --input data/etf_bars.parquet --wfo --out data/etf_wfo
 ```
+
+- 默认入口仍为单指数。ETF 使用独立命令和费用配置。固定 ETF 池不代表历史全市场，存在选择偏差。
+- ETF 行情由 AKShare 获取，分红和份额变化从新浪 hfq.js 的累计字段计算。旧版 Parquet 如有复权变化，需重新下载或补齐每原份现金 cash_dividend（默认 0）和新旧份额比 split_ratio（默认 1）。分红按除息日到账、零碎份额按开盘价折现，属于模拟假设。限价由配置估算，数据不符时需核查。配置中 no_quote_dates 列出的 3 个历史缺报价日按前收盘估值并禁止成交，标记 no_quote，仅在上市区间内且原始行情缺失时使用。其他持仓缺行情会停止。510500 的 2022 年 8 月折算依据行情切换日覆盖为 8 月 29 日。
+- WFO 先在训练区间选参，再拼接样本外决策并连续撮合。首次决策在首个训练窗口末日收盘，后续按交易日等间隔决策，跨窗口保留仓位，拒单等下次调仓再评估。prior_equity 与 prior_date 用于计入首日收益。基准为配置的 ETF，日期不齐时不计算超额收益。
 
 ### 当前默认流程 · 单指数择时
 
@@ -96,7 +100,7 @@ python -m src.run_stocks --input data/demo/signals.parquet --out data/replay --w
 - 次日开盘先卖后买，同方向按代码顺序，每股每天最多一笔净交易。开盘涨停不买、跌停不卖。整笔成交或拒绝，下一日只看最新目标。未模拟排队、成交量或部分成交。
 - configs/settings.yaml 使用项目约定的固定费率。滑点按开盘价计算并限制在限价内，模拟成交均价可有小数分，成交金额及各项费用四舍五入到分。跨费率变更区间需另行处理。
 - 持仓期间若退市或后复权价与原价之比的相对变动超过 0.000001，回放会报错，避免遗漏权益结算。低精度复权价可能误触发。暂未实现分红送转和退市结算。
-- 尚未接入行情下载、GPU 训练、WFO 或第三方撮合引擎。示例没有样本外验证，不能据此评价策略收益。
+- 个股流程尚未接入行情下载、GPU 训练、WFO 或第三方撮合引擎。示例没有样本外验证，不能据此评价策略收益。
 
 ## 规划中的完整工作流
 1. **数据层（本地）**：AKShare/BaoStock 拉取日线数据（保留后复权与不复权价、涨跌停及停牌标记），存储为 Parquet 并同步至 Google Drive。

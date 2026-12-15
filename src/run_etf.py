@@ -64,6 +64,7 @@ def demo() -> pl.DataFrame:
                     upper,
                     lower,
                     adj,
+                    ex_div,
                     role,
                     category,
                 )
@@ -83,6 +84,7 @@ def demo() -> pl.DataFrame:
             "upper": pl.Float64,
             "lower": pl.Float64,
             "adj_factor": pl.Float64,
+            "cash_dividend": pl.Float64,
             "role": pl.String,
             "category": pl.String,
         },
@@ -156,7 +158,7 @@ def main() -> None:
             print(
                 f"  Fold {f['fold']}: {f['test_start']}..{f['test_end']} "
                 f"params=(mw={f['momentum_window']}, ma={f['ma_window']}, k={f['top_k']}) "
-                f"OOS Ret={f['oos_total_return']*100:.2f}% MaxDD={f['oos_max_drawdown']*100:.2f}%"
+                f"OOS Ret={f['oos_total_return'] * 100:.2f}% MaxDD={f['oos_max_drawdown'] * 100:.2f}%"
             )
     else:
         signals = etf_rotation_weights(

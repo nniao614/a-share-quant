@@ -1,7 +1,5 @@
 """Walk-Forward Optimization (WFO) with out-of-sample equity stitching."""
 
-from dataclasses import replace
-from decimal import Decimal
 from itertools import product
 from typing import Any
 
@@ -26,6 +24,8 @@ def run_wfo(
     defensive_symbols: set[str] | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, list[dict[str, Any]]]:
     """Optimize on rolling IS windows and stitch strictly OOS event replays."""
+    if rebalance_days < 1:
+        raise ValueError("rebalance_days must be positive")
     if train_days < 20 or test_days < 5:
         raise ValueError("train_days >= 20 and test_days >= 5 required")
 
@@ -40,9 +40,7 @@ def run_wfo(
     if not grid:
         raise ValueError("parameter grid cannot be empty")
 
-    current_capital = costs.initial_cash
-    oos_equities: list[pl.DataFrame] = []
-    oos_orders: list[pl.DataFrame] = []
+    decisions: list[pl.DataFrame] = []
     fold_summaries: list[dict[str, Any]] = []
 
     fold_idx = 0
@@ -62,10 +60,16 @@ def run_wfo(
         best_score: tuple[float, float, float] | None = None
         best_is_metrics: dict[str, Any] = {}
 
+        offset = start_idx - (train_days - 1)
         for mw, maw, tk in grid:
+            warmup = max(mw, maw - 1)
+            first_decision = warmup + (-(warmup + offset)) % rebalance_days
+            if first_decision > train_days - 2:
+                continue
             sig = etf_rotation_weights(
                 train_slice,
                 momentum_window=mw,
+                day_offset=offset,
                 ma_window=maw,
                 top_k=tk,
                 rebalance_days=rebalance_days,
@@ -82,7 +86,8 @@ def run_wfo(
                 best_params = (mw, maw, tk)
                 best_is_metrics = m
 
-        assert best_params is not None
+        if best_params is None:
+            raise ValueError("training window too short for parameter grid")
         best_mw, best_maw, best_tk = best_params
 
         window_slice = sorted_bars.filter(
@@ -91,22 +96,21 @@ def run_wfo(
         full_sig = etf_rotation_weights(
             window_slice,
             momentum_window=best_mw,
+            day_offset=offset,
             ma_window=best_maw,
             top_k=best_tk,
             rebalance_days=rebalance_days,
             risk_symbols=risk_symbols,
             defensive_symbols=defensive_symbols,
         )
-        oos_sig = full_sig.filter(pl.col("date") >= test_start)
-
-        fold_costs = replace(costs, initial_cash=current_capital)
-        oos_eq, oos_ords = replay(oos_sig, fold_costs)
-        oos_m = compute_metrics(oos_eq, oos_ords)
-        current_capital = Decimal(str(oos_eq["equity"][-1]))
-
-        oos_equities.append(oos_eq)
-        if not oos_ords.is_empty():
-            oos_orders.append(oos_ords)
+        # A decision at the final training close can trade at the first
+        # test open. The next fold owns the shared boundary close.
+        end = (
+            pl.col("date") <= test_end
+            if test_end == dates[-1]
+            else pl.col("date") < test_end
+        )
+        decisions.append(full_sig.filter((pl.col("date") >= train_end) & end))
 
         fold_summaries.append(
             {
@@ -120,26 +124,26 @@ def run_wfo(
                 "top_k": best_tk,
                 "is_sharpe": best_is_metrics["sharpe"],
                 "is_calmar": best_is_metrics["calmar"],
-                "oos_total_return": oos_m["total_return"],
-                "oos_sharpe": oos_m["sharpe"],
-                "oos_max_drawdown": oos_m["max_drawdown"],
             }
         )
         start_idx += test_days
 
-    stitched_eq = pl.concat(oos_equities).sort("date")
-    if oos_orders:
-        stitched_orders = pl.concat(oos_orders).sort("date", "symbol")
-    else:
-        stitched_orders = pl.DataFrame(
-            schema={
-                "date": pl.Date,
-                "symbol": pl.String,
-                "delta": pl.Int64,
-                "status": pl.String,
-                "price": pl.Float64,
-                "commission": pl.Float64,
-                "tax": pl.Float64,
-            }
+    # Carry the ledger across folds. Retain the previous close as a metric
+    # baseline without counting it as an OOS session.
+    ledger, orders = replay(pl.concat(decisions), costs)
+    equity = ledger.with_columns(
+        prior_equity=pl.col("equity").shift(1),
+        prior_date=pl.col("date").shift(1),
+    ).slice(1)
+    for i, fold in enumerate(fold_summaries):
+        part = equity.slice(i * test_days, test_days)
+        trades = orders.filter(
+            pl.col("date").is_between(part["date"][0], part["date"][-1])
         )
-    return stitched_eq, stitched_orders, fold_summaries
+        m = compute_metrics(part, trades)
+        fold.update(
+            oos_total_return=m["total_return"],
+            oos_sharpe=m["sharpe"],
+            oos_max_drawdown=m["max_drawdown"],
+        )
+    return equity, orders, fold_summaries

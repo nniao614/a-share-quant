@@ -5,7 +5,15 @@ import polars as pl
 KEY = ["date", "symbol"]
 PRICES = ["open", "close", "hfq_close", "upper", "lower"]
 FLAGS = ["suspended", "is_st", "delisted"]
-OPTIONAL_NUMERIC = ["high", "low", "volume", "amount", "adj_factor"]
+OPTIONAL_NUMERIC = [
+    "high",
+    "low",
+    "volume",
+    "amount",
+    "adj_factor",
+    "cash_dividend",
+    "split_ratio",
+]
 OPTIONAL_STRING = ["role", "category"]
 
 
@@ -41,7 +49,7 @@ def validate(
             if not frame.schema[col].is_numeric():
                 raise ValueError(f"nonnumeric optional column {col}")
             exprs.append(pl.col(col).cast(pl.Float64))
-            if col == "adj_factor":
+            if col in ("adj_factor", "cash_dividend", "split_ratio"):
                 non_null_cols.append(col)
 
     for col in OPTIONAL_STRING:
@@ -50,6 +58,14 @@ def validate(
                 raise ValueError(f"{col} must be String")
             exprs.append(pl.col(col))
 
+    if "no_quote" in frame.columns:
+        if (
+            frame.schema["no_quote"] != pl.Boolean
+            or frame.filter(pl.col("no_quote") & ~pl.col("suspended")).height
+        ):
+            raise ValueError("no_quote rows must be suspended")
+        exprs.append(pl.col("no_quote"))
+        non_null_cols.append("no_quote")
     if with_target:
         if "target" not in frame.columns or not frame.schema["target"].is_integer():
             raise ValueError("target must be an integer column")
@@ -57,6 +73,11 @@ def validate(
         non_null_cols.append("target")
 
     if with_weights:
+        if "rebalance" in frame.columns:
+            if frame.schema["rebalance"] != pl.Boolean:
+                raise ValueError("rebalance must be boolean")
+            exprs.append(pl.col("rebalance"))
+            non_null_cols.append("rebalance")
         if (
             "target_weight" not in frame.columns
             or not frame.schema["target_weight"].is_numeric()
@@ -73,6 +94,31 @@ def validate(
     if df.filter(pl.col("upper").is_null() != pl.col("lower").is_null()).height:
         raise ValueError("upper and lower must both be null or both be non-null")
 
+    for col in ("cash_dividend", "split_ratio"):
+        if (
+            col in df.columns
+            and df.filter(
+                ~pl.col(col).is_finite()
+                | (pl.col(col) < 0)
+                | ((pl.col(col) == 0) & pl.lit(col == "split_ratio"))
+            ).height
+        ):
+            raise ValueError(f"invalid {col}")
+    if (
+        "adj_factor" in df.columns
+        and df.filter(
+            ~pl.col("adj_factor").is_finite() | (pl.col("adj_factor") <= 0)
+        ).height
+    ):
+        raise ValueError("adj_factor must be positive and finite")
+    if (
+        "rebalance" in df.columns
+        and df.group_by("date")
+        .agg(pl.col("rebalance").n_unique())
+        .filter(pl.col("rebalance") != 1)
+        .height
+    ):
+        raise ValueError("inconsistent rebalance flag on same date")
     if df.select(KEY).is_duplicated().any():
         raise ValueError("need one row per symbol per session, including suspensions")
     if require_dense and df.height != df["date"].n_unique() * df["symbol"].n_unique():
@@ -143,9 +189,7 @@ def validate(
             | (pl.col("target_weight") > 1.0)
         ).height:
             raise ValueError("target_weight must be finite and in [0, 1]")
-        bad_sums = df.group_by("date").agg(
-            pl.col("target_weight").sum().alias("w_sum")
-        )
+        bad_sums = df.group_by("date").agg(pl.col("target_weight").sum().alias("w_sum"))
         if bad_sums.filter(pl.col("w_sum") > 1.0 + 1e-6).height:
             raise ValueError("daily target_weight sum cannot exceed 1.0")
 

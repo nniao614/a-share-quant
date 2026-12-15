@@ -80,6 +80,8 @@ def replay(
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     has_target = "target" in frame.columns
     has_weights = "target_weight" in frame.columns
+    if has_target and has_weights:
+        raise ValueError("ambiguous share and weight targets")
     weight_mode = has_weights and not has_target
 
     decimals = costs.price_decimals if price_decimals is None else price_decimals
@@ -111,6 +113,7 @@ def replay(
     cash = money(costs.initial_cash)
     positions: dict[str, int] = {}
     pending_shares: dict[str, int] = {}
+    rebalance = False
     pending_weights: dict[str, float] = {}
     previous_factor: dict[str, float] = {}
     last_close: dict[str, Decimal] = {}
@@ -120,6 +123,11 @@ def replay(
         date = group["date"][0]
         rows = {row["symbol"]: row for row in group.iter_rows(named=True)}
 
+        missing = positions.keys() - rows.keys()
+        if missing:
+            raise ValueError(
+                f"{date}: missing held ETF bars {sorted(missing)}; supply suspension or settlement"
+            )
         for symbol, row in rows.items():
             factor = (
                 float(row["adj_factor"])
@@ -140,35 +148,32 @@ def replay(
                         raise ValueError(
                             f"{date} {symbol}: held through delisting; explicit settlement required"
                         )
-                    if abs(adj_ratio - 1.0) > 1e-4:
-                        if adj_ratio >= 1.2 or adj_ratio <= 0.85:
-                            new_qty_dec = Decimal(qty) * Decimal(str(adj_ratio))
-                            new_qty = int(new_qty_dec)
-                            frac = new_qty_dec - Decimal(new_qty)
-                            cash += money(frac * Decimal(str(row["open"])))
-                            if new_qty > 0:
-                                positions[symbol] = new_qty
-                            else:
-                                positions.pop(symbol, None)
+                    dividend = Decimal(str(row.get("cash_dividend", 0)))
+                    split = Decimal(str(row.get("split_ratio", 1)))
+                    if dividend or split != 1:
+                        cash += money(Decimal(qty) * dividend)
+                        new_qty_dec = Decimal(qty) * split
+                        new_qty = int(new_qty_dec)
+                        cash += money(
+                            (new_qty_dec - new_qty) * Decimal(str(row["open"]))
+                        )
+                        if new_qty:
+                            positions[symbol] = new_qty
                         else:
-                            ref_price = last_close.get(
-                                symbol, Decimal(str(row["open"]))
-                            )
-                            div_cash = money(
-                                Decimal(qty)
-                                * ref_price
-                                * (Decimal(1) - Decimal(1) / Decimal(str(adj_ratio)))
-                            )
-                            if div_cash != 0:
-                                cash += div_cash
+                            positions.pop(symbol, None)
+                    elif abs(adj_ratio - 1) > (1e-9 if "adj_factor" in row else 1e-4):
+                        raise ValueError(
+                            f"{date} {symbol}: provide cash_dividend or split_ratio for adjustment"
+                        )
             previous_factor[symbol] = factor
 
         if not weight_mode:
             pending_targets = pending_shares
+        elif not rebalance:
+            pending_targets = {}
         else:
             open_equity = cash + sum(
-                Decimal(qty)
-                * Decimal(str(rows[s]["open"] if s in rows else last_close[s]))
+                Decimal(qty) * Decimal(str(rows[s]["open"]))
                 for s, qty in positions.items()
                 if qty > 0
             )
@@ -188,9 +193,6 @@ def replay(
                         // (est_buy_price * costs.lot_size)
                     )
                     pending_targets[s] = max(0, lots) * costs.lot_size
-            for s, qty in positions.items():
-                if qty > 0 and s in rows and s not in pending_targets:
-                    pending_targets[s] = 0
 
         # Net once per symbol, sell existing holdings first. No intraday resale.
         changes = [
@@ -199,6 +201,10 @@ def replay(
             if qty != positions.get(s, 0) and s in rows
         ]
         for delta, s in sorted(changes, key=lambda pair: (pair[0] > 0, pair[1])):
+            if weight_mode and delta > 0:
+                delta = (delta // costs.lot_size) * costs.lot_size
+                if not delta:
+                    continue
             row = rows[s]
             buy = delta > 0
             opening = Decimal(str(row["open"]))
@@ -262,14 +268,13 @@ def replay(
 
         for s, r in rows.items():
             last_close[s] = Decimal(str(r["close"]))
-        value = sum(
-            last_close[s] * qty for s, qty in positions.items() if qty > 0
-        )
+        value = sum(last_close[s] * qty for s, qty in positions.items() if qty > 0)
         equity.append((date, float(cash), float(money(cash + value))))
 
         if not weight_mode:
             pending_shares = {s: r["target"] for s, r in rows.items()}
         else:
+            rebalance = group["rebalance"][0] if "rebalance" in group.columns else True
             pending_weights = {s: float(r["target_weight"]) for s, r in rows.items()}
 
     schema = {

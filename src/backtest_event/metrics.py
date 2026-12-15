@@ -28,8 +28,14 @@ def compute_metrics(
     dates = eq["date"].to_list()
     nav = eq["equity"].cast(pl.Float64)
     n = len(nav)
+    baseline_date = dates[0]
+    if "prior_equity" in eq.columns:
+        baseline_date = eq["prior_date"][0]
+        nav = pl.concat([eq["prior_equity"].head(1).cast(pl.Float64), nav])
+    if sessions <= 0 or nav.min() <= 0 or not nav.is_finite().all():
+        raise ValueError("invalid sessions or equity")
     total_return = float(nav[-1] / nav[0] - 1.0)
-    years = max((n - 1) / sessions, 1.0 / sessions)
+    years = max((len(nav) - 1) / sessions, 1.0 / sessions)
     cagr = float((nav[-1] / nav[0]) ** (1.0 / years) - 1.0) if nav[0] > 0 else 0.0
     max_dd = _max_drawdown(nav)
 
@@ -58,9 +64,7 @@ def compute_metrics(
     total_tax = float(filled["tax"].sum()) if filled.height else 0.0
 
     if filled.height:
-        traded_notional = float(
-            (filled["price"].abs() * filled["delta"].abs()).sum()
-        )
+        traded_notional = float((filled["price"].abs() * filled["delta"].abs()).sum())
         avg_equity = float(nav.mean())
         annual_turnover = (
             float(traded_notional / avg_equity / years) if avg_equity > 0 else 0.0
@@ -98,13 +102,14 @@ def compute_metrics(
         bench = (
             benchmark_bars.filter(
                 (pl.col("symbol") == benchmark_symbol)
-                & (pl.col("date") >= dates[0])
+                & (pl.col("date") >= baseline_date)
                 & (pl.col("date") <= dates[-1])
             )
             .sort("date")
             .select("date", "hfq_close")
         )
-        if bench.height >= 2:
+        expected = [baseline_date, *dates] if "prior_equity" in eq.columns else dates
+        if bench.height >= 2 and bench["date"].to_list() == expected:
             b_nav = bench["hfq_close"].cast(pl.Float64)
             b_years = max((bench.height - 1) / sessions, 1.0 / sessions)
             b_ret = float(b_nav[-1] / b_nav[0] - 1.0)
@@ -122,6 +127,7 @@ def compute_metrics(
 
 def format_metrics(metrics: dict[str, Any]) -> str:
     """Format a metrics dictionary into a readable CLI summary table."""
+
     def pct(v: float | None) -> str:
         return "N/A" if v is None else f"{v * 100:.2f}%"
 
@@ -145,10 +151,12 @@ def format_metrics(metrics: dict[str, Any]) -> str:
     if metrics.get("benchmark_symbol"):
         lines.extend(
             [
-                f"Benchmark ({metrics['benchmark_symbol']}): "
-                f"Ret={pct(metrics['benchmark_total_return'])}, "
-                f"CAGR={pct(metrics['benchmark_cagr'])}, "
-                f"MaxDD={pct(metrics['benchmark_max_drawdown'])}",
+                (
+                    f"Benchmark ({metrics['benchmark_symbol']}): "
+                    f"Ret={pct(metrics['benchmark_total_return'])}, "
+                    f"CAGR={pct(metrics['benchmark_cagr'])}, "
+                    f"MaxDD={pct(metrics['benchmark_max_drawdown'])}"
+                ),
                 f"Excess vs Bench : Ret={pct(metrics['excess_return'])}, CAGR={pct(metrics['excess_cagr'])}",
             ]
         )

@@ -10,6 +10,7 @@ def etf_rotation_weights(
     ma_window: int = 20,
     top_k: int = 1,
     rebalance_days: int = 5,
+    day_offset: int = 0,
     risk_symbols: set[str] | None = None,
     defensive_symbols: set[str] | None = None,
 ) -> pl.DataFrame:
@@ -18,6 +19,15 @@ def etf_rotation_weights(
         raise ValueError("invalid rotation parameters")
 
     df = bars.sort("date", "symbol")
+    if "role" in df.columns and (
+        df["role"].null_count()
+        or not df["role"].is_in(["risk", "defensive"]).all()
+        or df.group_by("symbol")
+        .agg(pl.col("role").n_unique())
+        .filter(pl.col("role") > 1)
+        .height
+    ):
+        raise ValueError("each ETF must have one stable risk or defensive role")
     all_symbols = set(df["symbol"].unique().to_list())
     if risk_symbols is None or defensive_symbols is None:
         if "role" in df.columns:
@@ -41,19 +51,22 @@ def etf_rotation_weights(
         (price / price.shift(momentum_window).over("symbol") - 1.0).alias("score")
     ]
     if ma_window > 0:
-        exprs.append(price.rolling_mean(window_size=ma_window).over("symbol").alias("ma"))
+        exprs.append(
+            price.rolling_mean(window_size=ma_window).over("symbol").alias("ma")
+        )
     else:
         exprs.append(pl.lit(None, dtype=pl.Float64).alias("ma"))
 
     enriched = df.with_columns(exprs)
 
     current_weights: dict[str, float] = {}
+    decisions: list[bool] = []
     weights_out: list[float] = []
-    for day_idx, group in enumerate(
-        enriched.partition_by("date", maintain_order=True)
-    ):
+    for day_idx, group in enumerate(enriched.partition_by("date", maintain_order=True)):
         rows = list(group.iter_rows(named=True))
-        if day_idx % rebalance_days == 0:
+        decision = (day_idx + day_offset) % rebalance_days == 0
+        decisions.extend([decision] * len(rows))
+        if decision:
             risk_candidates: list[tuple[float, str]] = []
             def_candidates: list[tuple[float, str]] = []
             for row in rows:
@@ -65,9 +78,7 @@ def etf_rotation_weights(
                     continue
                 if sym in risk_set:
                     ma_val = row["ma"]
-                    if ma_window > 0 and (
-                        ma_val is None or row["hfq_close"] <= ma_val
-                    ):
+                    if ma_window > 0 and (ma_val is None or row["hfq_close"] <= ma_val):
                         continue
                     risk_candidates.append((float(score), sym))
                 elif sym in def_set:
@@ -90,5 +101,6 @@ def etf_rotation_weights(
             weights_out.append(current_weights.get(row["symbol"], 0.0))
 
     return enriched.drop("ma").with_columns(
-        pl.Series("target_weight", weights_out, dtype=pl.Float64)
+        pl.Series("rebalance", decisions, dtype=pl.Boolean),
+        pl.Series("target_weight", weights_out, dtype=pl.Float64),
     )

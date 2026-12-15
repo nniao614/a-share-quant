@@ -9,17 +9,22 @@ etfs:
     t_plus: 1
   - symbol: "510500"
     name: "中证500ETF"
+    # 新浪 8/26 与 8/29 重复记录同一累计份额，8/29 开盘才采用折算后报价。
+    split_effective_dates:
+      "2022-08-26": "2022-08-29"
     role: "risk"
     category: "broad"
     limit_pct: 0.10
     t_plus: 1
   - symbol: "512100"
+    no_quote_dates: ["2022-09-02"]
     name: "中证1000ETF"
     role: "risk"
     category: "broad"
     limit_pct: 0.10
     t_plus: 1
   - symbol: "159915"
+    no_quote_dates: ["2021-02-08"]
     name: "创业板ETF"
     role: "risk"
     category: "broad"
@@ -52,6 +57,7 @@ etfs:
     limit_pct: 0.10
     t_plus: 0
   - symbol: "511260"
+    no_quote_dates: ["2018-08-17"]
     name: "十年国债ETF"
     role: "defensive"
     category: "bond"
