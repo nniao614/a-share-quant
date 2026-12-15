@@ -7,7 +7,7 @@ import yaml
 from src.backtest_event.engine import Costs, replay
 from src.data_pipeline.bars import validate
 from src.factors.momentum import momentum_targets
-from src.run import CONFIG, demo
+from src.run_stocks import CONFIG, demo
 
 
 class ReplayTests(unittest.TestCase):

@@ -16,3 +16,4 @@ jobs:
       - run: python -m pip install -r requirements-local.txt "${{ matrix.polars }}"
       - run: python -m unittest discover -s tests
       - run: python -m src.run --demo --out data/demo
+      - run: python -m src.run_stocks --demo --out data/stocks
