@@ -2,6 +2,17 @@
 
 面向 A 股的多因子量化研发框架：结合 **本地数据/精测** 与 **Google Colab GPU 训练**。
 
+## 目录与依赖
+
+| 路径 | 用途 |
+| --- | --- |
+| src/run.py | 命令行入口和合成行情 |
+| src/data_pipeline、src/factors、src/backtest_event | 行情校验、示例因子、开盘撮合 |
+| configs、tests、.github/workflows | 交易参数、回归测试、持续集成 |
+| src/models、src/backtest_vec、notebooks | 预留的训练、快筛与 Colab 目录 |
+
+本地回放只需 requirements-local.txt。requirements.txt 包含本地依赖和规划中的研究工具，完整研究环境尚未验证。架构和交易约束见 [AGENT.md](./AGENT.md)。
+
 ## 目前可运行的功能
 
 本地日线回放原型，推荐 Python 3.12。在仓库根目录运行以下命令，无需联网下载行情、配置密钥或安装 GPU 依赖。
@@ -34,6 +45,8 @@ python -m src.run --input data/demo/signals.parquet --out data/replay --window 5
 | hfq_close | 数值，高精度后复权收盘价 |
 | upper, lower | 数值，按历史日期与证券实际适用的未复权涨跌停价，暂不支持无限价日 |
 | suspended, is_st, delisted | Boolean，当日停牌、历史 ST、已退市标记 |
+
+原始价格与限价必须按分报价，允许至多 0.0005 元的浮点误差，校验后统一保留两位小数。后复权价保留原精度。证券代码不可带首尾空格。
 
 仅支持固定股票池，每日每股一行。停牌须保留行并提供有效估值和上下界，已退市标记持续为真。数据提供方需核实交易日历和历史股票池，包含后来退市的股票。校验只能发现面板内部缺行，无法发现全市场整日缺失、遗漏证券或错误的历史状态。
 

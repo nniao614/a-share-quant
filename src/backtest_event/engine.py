@@ -35,16 +35,10 @@ class Costs:
 
 
 def replay(frame: pl.DataFrame, costs: Costs) -> tuple[pl.DataFrame, pl.DataFrame]:
-    bars = validate(frame)
-    target = frame["target"]
-    if (
-        not target.dtype.is_integer()
-        or target.null_count()
-        or target.min() < 0
-        or (target % 100 != 0).any()
-    ):
+    bars = validate(frame, with_target=True)
+    target = bars["target"]
+    if target.min() < 0 or target.max() > 2**63 - 1 or (target % 100 != 0).any():
         raise ValueError("targets must be nonnegative whole lots")
-    bars = bars.with_columns(frame.sort("date", "symbol")["target"])
     cash = money(costs.initial_cash)
     positions = {}
     pending = {}

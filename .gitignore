@@ -26,3 +26,8 @@ configs/secrets.yaml
 
 # 系统文件
 .DS_Store
+
+.ruff_cache/
+.coverage
+.env.*
+!.env.example

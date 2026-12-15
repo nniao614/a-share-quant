@@ -75,3 +75,30 @@ class ReplayTests(unittest.TestCase):
     def test_st(self):
         df = validate(demo()).with_columns(is_st=True)
         self.assertEqual(momentum_targets(df)["target"].sum(), 0)
+
+    def test_mixed_precision_limit(self):
+        bars = self.bars.with_columns(pl.col("upper").cast(pl.Float32))
+        bars[1, "open"] = 11.22
+        bars[1, "upper"] = 11.22
+        self.assertEqual(replay(bars, self.costs)[1]["status"].to_list(), ["limit"])
+        bars[1, "open"] = 11.215
+        with self.assertRaisesRegex(ValueError, "cents"):
+            replay(bars, self.costs)
+
+    def test_sell_funds_rotation(self):
+        a = self.bars.with_columns(symbol=pl.lit("Z"))
+        b = self.bars.with_columns(symbol=pl.lit("A"), target=pl.Series([0, 100, 0]))
+        _, orders = replay(
+            pl.concat([a, b]).reverse(), replace(self.costs, initial_cash=1050)
+        )
+        self.assertEqual(orders["symbol"].to_list(), ["Z", "Z", "A"])
+        self.assertEqual(orders["status"].to_list(), ["filled"] * 3)
+
+    def test_missing_target(self):
+        with self.assertRaisesRegex(ValueError, "target"):
+            replay(demo(), self.costs)
+
+    def test_no_orders(self):
+        eq, orders = replay(self.bars.with_columns(target=0), self.costs)
+        self.assertTrue(orders.is_empty())
+        self.assertEqual(eq["cash"].to_list(), [100000.0] * 3)
