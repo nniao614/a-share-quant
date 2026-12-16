@@ -68,6 +68,8 @@ class PortfolioLedger:
         *,
         record_equity: bool = True,
         make_decision: bool = True,
+        fold_id: int = 0,
+        config_hash: str = "",
     ) -> None:
         """Execute one full trading session: corporate actions -> open auction -> close decision."""
         missing = self.held_symbols - rows.keys()
@@ -252,41 +254,81 @@ class PortfolioLedger:
             )
 
         if make_decision:
-            is_reb = (self.day_idx % cfg.rebalance_days) == 0
-            if is_reb:
-                weights, scores = decide_weights(
-                    rows,
-                    self.dated_history,
-                    self.held_symbols,
-                    cfg,
-                    risk_symbols=self.risk_symbols,
-                    defensive_symbols=self.defensive_symbols,
-                )
-                self.pending_weights = {s: weights.get(s, 0.0) for s in rows}
-                self.rebalance = True
-            else:
-                # Recompute scores only for logging; preserve existing target weights.
-                _, scores = decide_weights(
-                    rows,
-                    self.dated_history,
-                    self.held_symbols,
-                    cfg,
-                    risk_symbols=self.risk_symbols,
-                    defensive_symbols=self.defensive_symbols,
-                )
-                self.rebalance = False
+            self._record_close_decision(
+                d,
+                rows,
+                cfg,
+                fold_id=fold_id,
+                config_hash=config_hash,
+            )
 
-            for s in sorted(rows):
-                self.decision_rows.append(
-                    (
-                        d,
-                        s,
-                        scores.get(s),
-                        self.pending_weights.get(s, 0.0),
-                        is_reb,
-                    )
-                )
+        self.day_idx += 1
 
+    def _record_close_decision(
+        self,
+        d: date,
+        rows: dict[str, dict[str, Any]],
+        cfg: RotationConfig,
+        *,
+        fold_id: int = 0,
+        config_hash: str = "",
+    ) -> None:
+        is_reb = (self.day_idx % cfg.rebalance_days) == 0
+        if is_reb:
+            weights, scores = decide_weights(
+                rows,
+                self.dated_history,
+                self.held_symbols,
+                cfg,
+                risk_symbols=self.risk_symbols,
+                defensive_symbols=self.defensive_symbols,
+            )
+            self.pending_weights = {s: weights.get(s, 0.0) for s in rows}
+            self.rebalance = True
+        else:
+            # Recompute scores only for logging; preserve existing target weights.
+            _, scores = decide_weights(
+                rows,
+                self.dated_history,
+                self.held_symbols,
+                cfg,
+                risk_symbols=self.risk_symbols,
+                defensive_symbols=self.defensive_symbols,
+            )
+            self.rebalance = False
+
+        for s in sorted(rows):
+            self.decision_rows.append(
+                (
+                    d,
+                    s,
+                    scores.get(s),
+                    self.pending_weights.get(s, 0.0),
+                    is_reb,
+                    fold_id,
+                    config_hash,
+                )
+            )
+
+    def override_day_decision(
+        self,
+        d: date,
+        rows: dict[str, dict[str, Any]],
+        cfg: RotationConfig,
+        *,
+        fold_id: int,
+        config_hash: str = "",
+    ) -> None:
+        """Replace boundary close decision cleanly when WFO transitions to a new fold config."""
+        self.decision_rows = [r for r in self.decision_rows if r[0] != d]
+        self.day_idx -= 1
+        self._record_close_decision(
+            d,
+            rows,
+            cfg,
+            fold_id=fold_id,
+            config_hash=config_hash,
+        )
         self.day_idx += 1
 
     def to_frames(self) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
@@ -316,6 +358,8 @@ class PortfolioLedger:
                 "score": pl.Float64,
                 "target_weight": pl.Float64,
                 "rebalance": pl.Boolean,
+                "fold": pl.Int64,
+                "config_hash": pl.String,
             },
             orient="row",
         )

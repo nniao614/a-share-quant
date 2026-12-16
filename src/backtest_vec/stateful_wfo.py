@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import date
 from decimal import Decimal
+import hashlib
+import json
 from typing import Any
 
 import polars as pl
@@ -17,7 +19,13 @@ from src.data_pipeline.bars import validate
 from src.factors.us_etf_strategy import RotationConfig, validate_roles
 
 
-def run_stateful_wfo(
+def _cfg_hash(cfg: RotationConfig) -> str:
+    return hashlib.sha256(
+        json.dumps(asdict(cfg), sort_keys=True, separators=(",", ":")).encode("utf8")
+    ).hexdigest()[:12]
+
+
+def run_stateful_wfo_with_ledger(
     bars: pl.DataFrame,
     costs: Costs,
     param_grid: list[RotationConfig],
@@ -27,7 +35,7 @@ def run_stateful_wfo(
     retry_rejected: bool = False,
     risk_symbols: set[str] | None = None,
     defensive_symbols: set[str] | None = None,
-) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[dict[str, Any]]]:
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[dict[str, Any]], PortfolioLedger]:
     """Run stateful WFO carrying cash, positions, and rank-buffer state across folds."""
     if train_days < 20 or test_days < 5:
         raise ValueError("train_days >= 20 and test_days >= 5 required")
@@ -99,36 +107,41 @@ def run_stateful_wfo(
                 best_is_metrics = m
 
         assert best_cfg is not None
+        cfg_h = _cfg_hash(best_cfg)
         # Decision at train_end close uses the newly selected fold parameters.
         if fold_idx == 1:
             d_base, rows_base = day_groups[train_days - 1]
-            oos_ledger.step_day(d_base, rows_base, best_cfg, record_equity=True, make_decision=True)
+            oos_ledger.step_day(
+                d_base,
+                rows_base,
+                best_cfg,
+                record_equity=True,
+                make_decision=True,
+                fold_id=fold_idx,
+                config_hash=cfg_h,
+            )
         else:
-            # Re-evaluate only the boundary close decision using the updated fold config.
             d_bnd, rows_bnd = day_groups[start_idx + train_days - 1]
-            oos_ledger.day_idx -= 1
-            is_reb = (oos_ledger.day_idx % best_cfg.rebalance_days) == 0
-            from src.factors.us_etf_strategy import decide_weights
-
-            if is_reb:
-                weights, scores = decide_weights(
-                    rows_bnd,
-                    oos_ledger.dated_history,
-                    oos_ledger.held_symbols,
-                    best_cfg,
-                    risk_symbols=r_final,
-                    defensive_symbols=d_final,
-                )
-                oos_ledger.pending_weights = {s: weights.get(s, 0.0) for s in rows_bnd}
-                oos_ledger.rebalance = True
-            else:
-                oos_ledger.rebalance = False
-            oos_ledger.day_idx += 1
+            oos_ledger.override_day_decision(
+                d_bnd,
+                rows_bnd,
+                best_cfg,
+                fold_id=fold_idx,
+                config_hash=cfg_h,
+            )
 
         # Step continuously through OOS fold [start_idx + train_days .. test_end_idx]
         for j in range(start_idx + train_days, test_end_idx + 1):
             d_j, rows_j = day_groups[j]
-            oos_ledger.step_day(d_j, rows_j, best_cfg, record_equity=True, make_decision=True)
+            oos_ledger.step_day(
+                d_j,
+                rows_j,
+                best_cfg,
+                record_equity=True,
+                make_decision=True,
+                fold_id=fold_idx,
+                config_hash=cfg_h,
+            )
 
         fold_summaries.append(
             {
@@ -137,6 +150,7 @@ def run_stateful_wfo(
                 "train_end": train_end.isoformat(),
                 "test_start": test_start.isoformat(),
                 "test_end": test_end.isoformat(),
+                "config_hash": cfg_h,
                 "momentum_window": best_cfg.momentum_window,
                 "ma_window": best_cfg.ma_window,
                 "top_k": best_cfg.top_k,
@@ -169,7 +183,32 @@ def run_stateful_wfo(
             oos_max_drawdown=m["max_drawdown"],
         )
 
-    return oos_equity, oos_orders, decisions, fold_summaries
+    return oos_equity, oos_orders, decisions, fold_summaries, oos_ledger
+
+
+def run_stateful_wfo(
+    bars: pl.DataFrame,
+    costs: Costs,
+    param_grid: list[RotationConfig],
+    *,
+    train_days: int = 504,
+    test_days: int = 126,
+    retry_rejected: bool = False,
+    risk_symbols: set[str] | None = None,
+    defensive_symbols: set[str] | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[dict[str, Any]]]:
+    """Run stateful WFO carrying cash, positions, and rank-buffer state across folds."""
+    eq, ords, decs, folds, _ = run_stateful_wfo_with_ledger(
+        bars,
+        costs,
+        param_grid,
+        train_days=train_days,
+        test_days=test_days,
+        retry_rejected=retry_rejected,
+        risk_symbols=risk_symbols,
+        defensive_symbols=defensive_symbols,
+    )
+    return eq, ords, decs, folds
 
 
 def run_ablation(

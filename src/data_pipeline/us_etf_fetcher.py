@@ -22,14 +22,30 @@ def _to_date(value: Any) -> date:
     return date.fromisoformat(str(value)[:10])
 
 
+def _future_split_product(
+    full_splits: list[tuple[date, float]] | None,
+    after_date: date,
+) -> float:
+    """Product of all split ratios occurring strictly after `after_date`."""
+    prod = 1.0
+    for d, ratio in full_splits or []:
+        if d > after_date and ratio > 0.0 and abs(ratio - 1.0) > 1e-9:
+            prod *= float(ratio)
+    return prod
+
+
 def _fetch_single_us_etf(
     yf: Any,
     meta: dict[str, Any],
     start_date: str,
     end_date: str | None,
+    *,
+    max_adj_ret_diff_warn: float = 1e-4,
+    max_adj_ret_diff_fail: float = 1e-2,
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     symbol = str(meta["symbol"])
-    hist = yf.Ticker(symbol).history(
+    ticker = yf.Ticker(symbol)
+    hist = ticker.history(
         start=start_date,
         end=end_date,
         auto_adjust=False,
@@ -63,10 +79,20 @@ def _fetch_single_us_etf(
         else [0.0] * n
     )
 
+    # Fetch full split history when end_date is bounded so post-cutoff splits are also undone.
+    post_end_splits: list[tuple[date, float]] = []
+    if end_date is not None:
+        raw_splits_attr = getattr(ticker, "splits", None)
+        if raw_splits_attr is not None and len(raw_splits_attr) > 0:
+            for idx, val in raw_splits_attr.items():
+                if val is not None and math.isfinite(float(val)):
+                    post_end_splits.append((_to_date(idx), float(val)))
+
     # Yahoo returns split-adjusted OHLC and Dividends even when auto_adjust=False.
-    # Reconstruct pre-split nominal prices only if splits occurred in the window.
+    # Reconstruct pre-split nominal prices across both in-window and post-cutoff splits.
+    post_cutoff_factor = _future_split_product(post_end_splits, dates[-1])
     future_split_factor = [1.0] * n
-    running = 1.0
+    running = post_cutoff_factor
     splits_count = 0
     for i in range(n - 1, -1, -1):
         future_split_factor[i] = running
@@ -74,7 +100,11 @@ def _fetch_single_us_etf(
             splits_count += 1
             running *= split_raw[i]
 
-    price_basis = "reconstructed_raw" if splits_count > 0 else "exact_raw"
+    price_basis = (
+        "reconstructed_raw"
+        if (splits_count > 0 or abs(post_cutoff_factor - 1.0) > 1e-9)
+        else "exact_raw"
+    )
     opens = [round(float(v) * future_split_factor[i], 2) for i, v in enumerate(hist["Open"].tolist())]
     highs = [round(float(v) * future_split_factor[i], 2) for i, v in enumerate(hist["High"].tolist())]
     lows = [round(float(v) * future_split_factor[i], 2) for i, v in enumerate(hist["Low"].tolist())]
@@ -114,6 +144,16 @@ def _fetch_single_us_etf(
                 diff = abs(r_ours - r_yf)
                 if diff > max_ret_diff:
                     max_ret_diff = diff
+
+    if max_ret_diff > max_adj_ret_diff_fail:
+        raise ValueError(
+            f"{symbol}: Adj Close return residual {max_ret_diff:.6f} exceeds fail threshold {max_adj_ret_diff_fail}"
+        )
+    warnings: list[str] = []
+    if max_ret_diff > max_adj_ret_diff_warn:
+        warnings.append(
+            f"adj_close_ret_diff_warn:{round(max_ret_diff, 6)}>{max_adj_ret_diff_warn}"
+        )
 
     suspended = [v <= 0.0 for v in volumes]
     role = str(meta.get("role", "risk"))
@@ -169,9 +209,11 @@ def _fetch_single_us_etf(
         "end": dates[-1].isoformat(),
         "price_basis": price_basis,
         "splits_count": splits_count,
+        "post_cutoff_split_factor": round(post_cutoff_factor, 8),
         "dividends_count": dividends_count,
         "zero_volume_days": sum(1 for s in suspended if s),
         "max_adj_close_ret_diff": round(max_ret_diff, 8),
+        "warnings": warnings,
     }
     return df, info
 

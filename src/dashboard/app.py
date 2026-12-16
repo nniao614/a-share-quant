@@ -29,7 +29,8 @@ def _plot_nav_and_dd(
     nav_fig = go.Figure()
     dd_fig = go.Figure()
     for label, vals, color in curves:
-        if not vals or vals[0] <= 0:
+        clean = [v for v in vals if v is not None]
+        if not clean or len(clean) != len(vals) or vals[0] <= 0:
             continue
         norm = [v / vals[0] for v in vals]
         dd = _drawdown_series(norm)
@@ -78,12 +79,18 @@ def main() -> None:
 
     data = load_dashboard_data(wfo_dir, paper_dir, meta_path)
 
-    if data["unresolved_orders_count"] > 0:
+    # Separated alerts: Execution/Orders vs Data Freshness vs Scheduler Heartbeat vs Valuation
+    if data["execution_alert"]:
         st.error(
-            f"ALERT: {data['unresolved_orders_count']} unresolved/UNKNOWN paper order(s) require reconciliation!"
+            f"EXECUTION ALERT: status={data['last_run_status']} | "
+            f"unresolved_orders={data['unresolved_orders_count']}"
         )
-    if data["stale_alert"]:
-        st.warning("Data or scheduler heartbeat is older than 36 hours.")
+    if data["valuation_warnings"]:
+        st.warning(f"VALUATION WARNING: {data['valuation_warnings']}")
+    if data["data_stale_alert"]:
+        st.warning(f"DATA FRESHNESS ALERT: market bars updated at {data['data_updated_taipei']} (>36 business hrs).")
+    if data["scheduler_stale_alert"]:
+        st.warning(f"SCHEDULER HEARTBEAT ALERT: last run at {data['last_run_taipei']} (>36 business hrs).")
 
     latest = data["latest_paper"]
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -92,7 +99,7 @@ def main() -> None:
         f"${latest['paper_equity']:,.2f}" if latest else "No Live Data",
     )
     k2.metric(
-        "Shadow Equity",
+        "Shadow Equity (Total Return)",
         f"${latest['shadow_equity']:,.2f}" if latest else "No Live Data",
         delta=(
             f"Div +${latest['shadow_dividend_accrued']:,.2f}"
@@ -105,12 +112,13 @@ def main() -> None:
         f"${latest['paper_cash']:,.2f}" if latest else "—",
     )
     k4.metric(
-        "Data Updated (Taipei)",
+        "Market Data Updated (Taipei)",
         data["data_updated_taipei"] or "N/A",
+        delta="STALE" if data["data_stale_alert"] else "Fresh",
     )
     k5.metric(
-        "Scheduler Heartbeat",
-        data["last_run_status"] or "Idle",
+        "Scheduler / Orders Health",
+        "ALERT" if data["execution_alert"] else (data["last_run_status"] or "Idle"),
         delta=data["last_run_taipei"],
     )
 
@@ -124,11 +132,11 @@ def main() -> None:
             st.info("No live Paper snapshots yet. Run `--paper-plan` / `--paper-execute` / `--paper-reconcile` to populate `data/paper/`.")
         else:
             curves = [
-                ("Paper Equity", snaps["paper_equity"].to_list(), "#38bdf8"),
-                ("Shadow Equity", snaps["shadow_equity"].to_list(), "#34d399"),
+                ("Paper Equity (Broker)", snaps["paper_equity"].to_list(), "#38bdf8"),
+                ("Shadow Equity (Total Return)", snaps["shadow_equity"].to_list(), "#34d399"),
             ]
             if (snaps["benchmark_close"] > 0).all():
-                curves.append(("SPY Benchmark", snaps["benchmark_close"].to_list(), "#94a3b8"))
+                curves.append(("SPY Benchmark (Price Return)", snaps["benchmark_close"].to_list(), "#94a3b8"))
             nav_f, dd_f = _plot_nav_and_dd(snaps["date"].to_list(), curves, "Live Paper vs Shadow vs SPY (Segmented)")
             st.plotly_chart(nav_f, use_container_width=True)
             st.plotly_chart(dd_f, use_container_width=True)
@@ -142,10 +150,15 @@ def main() -> None:
         if wfo_eq is None or wfo_eq.is_empty():
             st.info("No historical WFO output found in `data/us_wfo`.")
         else:
+            curves = [("WFO OOS Strategy (Total Return)", wfo_eq["equity"].to_list(), "#60a5fa")]
+            if "benchmark_hfq_close" in wfo_eq.columns:
+                curves.append(("SPY Benchmark (Total Return, hfq_close)", wfo_eq["benchmark_hfq_close"].to_list(), "#94a3b8"))
+            elif "benchmark_close" in wfo_eq.columns:
+                curves.append(("SPY Benchmark (Price Return)", wfo_eq["benchmark_close"].to_list(), "#94a3b8"))
             nav_f, dd_f = _plot_nav_and_dd(
                 wfo_eq["date"].to_list(),
-                [("WFO OOS Strategy", wfo_eq["equity"].to_list(), "#60a5fa")],
-                "Historical WFO Out-of-Sample Equity (Pre-Holdout)",
+                curves,
+                "Historical WFO Out-of-Sample Equity (Total Return, Pre-Holdout)",
             )
             st.plotly_chart(nav_f, use_container_width=True)
             st.plotly_chart(dd_f, use_container_width=True)
@@ -155,22 +168,45 @@ def main() -> None:
     with tab_holdout:
         h_eq = data["holdout_equity"]
         h_m = data["holdout_metrics"]
+        hc_eq = data["holdout_carryover_equity"]
+        hc_m = data["holdout_carryover_metrics"]
         if h_eq is None or h_eq.is_empty():
             st.info("No untouched holdout output found.")
         else:
+            curves = [("Holdout Cold-Start (Total Return)", h_eq["equity"].to_list(), "#f59e0b")]
+            if hc_eq is not None and not hc_eq.is_empty() and hc_eq.height == h_eq.height:
+                curves.append(("Holdout Carryover from WFO (Total Return)", hc_eq["equity"].to_list(), "#a78bfa"))
+            if "benchmark_hfq_close" in h_eq.columns:
+                curves.append(("SPY Benchmark (Total Return, hfq_close)", h_eq["benchmark_hfq_close"].to_list(), "#94a3b8"))
+            elif "benchmark_close" in h_eq.columns:
+                curves.append(("SPY Benchmark (Price Return)", h_eq["benchmark_close"].to_list(), "#94a3b8"))
             nav_f, dd_f = _plot_nav_and_dd(
                 h_eq["date"].to_list(),
-                [("Holdout OOS Strategy", h_eq["equity"].to_list(), "#f59e0b")],
-                "Untouched Holdout Verification Segment",
+                curves,
+                "Untouched Holdout Verification Segment (Total Return)",
             )
             st.plotly_chart(nav_f, use_container_width=True)
             st.plotly_chart(dd_f, use_container_width=True)
+            c1, c2 = st.columns(2)
             if h_m:
-                st.json(h_m)
+                c1.json(h_m)
+            if hc_m:
+                c2.json(hc_m)
 
     st.subheader("Actual vs Target Positions")
     if data["positions_comparison"]:
-        st.dataframe(pl.DataFrame(data["positions_comparison"]), use_container_width=True)
+        if not data["target_known"]:
+            st.caption("Target plan unavailable -> target weights shown as UNKNOWN (never defaulted to 0%).")
+        display_rows = [
+            {
+                **r,
+                "target_weight": f"{r['target_weight']:.2%}" if r["target_weight"] is not None else "UNKNOWN",
+                "drift": f"{r['drift']:+.2%}" if r["drift"] is not None else "UNKNOWN",
+                "actual_weight": f"{r['actual_weight']:.2%}",
+            }
+            for r in data["positions_comparison"]
+        ]
+        st.dataframe(pl.DataFrame(display_rows), use_container_width=True)
     else:
         st.caption("No open positions recorded yet.")
 

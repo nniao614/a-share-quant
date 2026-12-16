@@ -12,20 +12,44 @@ import polars as pl
 import yaml
 
 from src.backtest_event.engine import Costs
-from src.backtest_event.ledger import run_stateful_backtest
+from src.backtest_event.ledger import PortfolioLedger, run_stateful_backtest
 from src.backtest_event.metrics import compute_metrics, format_metrics, yearly_breakdown
 from src.backtest_vec.stateful_wfo import (
     run_ablation,
     run_capital_stress,
-    run_stateful_wfo,
+    run_stateful_wfo_with_ledger,
 )
 from src.data_pipeline.bars import validate
 from src.data_pipeline.us_etf_fetcher import fetch_us_etf_universe
-from src.factors.us_etf_strategy import RotationConfig
+from src.factors.us_etf_strategy import RotationConfig, validate_roles
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "configs/us_etf_settings.yaml"
 DEFAULT_UNIVERSE = ROOT / "configs/universe_us_etf.yaml"
+
+
+def _attach_benchmark(
+    eq_df: pl.DataFrame, bars: pl.DataFrame, benchmark_symbol: str
+) -> pl.DataFrame:
+    bench = (
+        bars.filter(pl.col("symbol") == benchmark_symbol)
+        .select(
+            "date",
+            pl.col("close").alias("benchmark_close"),
+            pl.col("hfq_close").alias("benchmark_hfq_close"),
+        )
+        .sort("date")
+    )
+    if bench.is_empty():
+        return eq_df
+    return eq_df.join(bench, on="date", how="left")
+
+
+def _load_universe_symbols(universe_path: Path) -> list[str]:
+    if not universe_path.exists():
+        return []
+    raw = yaml.safe_load(universe_path.read_text(encoding="utf8"))
+    return [str(item["symbol"]) for item in raw.get("etfs", [])]
 
 
 def demo() -> pl.DataFrame:
@@ -107,6 +131,7 @@ def main() -> None:
     parser.add_argument("--paper-dir", type=Path, default=Path("data/paper"))
     parser.add_argument("--plan-id", type=str, default=None)
     parser.add_argument("--submit", action="store_true", help="Actually submit Alpaca paper orders")
+    parser.add_argument("--deploy-config", type=Path, default=None, help="Frozen deploy YAML/JSON")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--universe", type=Path, default=DEFAULT_UNIVERSE)
     parser.add_argument("--start", type=str, default=None)
@@ -167,22 +192,74 @@ def main() -> None:
 
         from src.execution.alpaca_paper import (
             AlpacaPaperBroker,
+            PaperDeployConfig,
+            PaperRiskConfig,
             execute_open_window,
-            ny_today,
+            load_deploy_config,
             plan_after_close,
             reconcile_close,
         )
 
         load_dotenv()
+        deploy_cfg: PaperDeployConfig | None = None
+        if args.deploy_config is not None:
+            deploy_cfg = load_deploy_config(args.deploy_config)
+            if args.paper_execute and args.submit and not deploy_cfg.approved:
+                raise RuntimeError(
+                    f"deploy config {args.deploy_config} has approved=false; refusing --submit"
+                )
+            cfg = deploy_cfg.rotation
+
+        universe_syms = (
+            list(deploy_cfg.universe_symbols)
+            if deploy_cfg and deploy_cfg.universe_symbols
+            else _load_universe_symbols(args.universe)
+        )
+        strategy_id = deploy_cfg.strategy_id if deploy_cfg else "us_etf_rotation"
+        risk_cfg = deploy_cfg.risk if deploy_cfg else PaperRiskConfig()
+
         broker = AlpacaPaperBroker()
         if args.paper_plan:
             bars = validate(pl.read_parquet(args.bars), price_decimals=2, require_dense=False)
-            res = plan_after_close(bars, cfg, broker, args.paper_dir)
+            anchor = (
+                date.fromisoformat(deploy_cfg.rebalance_anchor_date)
+                if deploy_cfg and deploy_cfg.rebalance_anchor_date
+                else None
+            )
+            res = plan_after_close(
+                bars,
+                cfg,
+                broker,
+                args.paper_dir,
+                universe_symbols=universe_syms or None,
+                strategy_id=strategy_id,
+                config_hash=deploy_cfg.config_hash() if deploy_cfg else None,
+                rebalance_anchor_date=anchor,
+                retry_rejected=deploy_cfg.retry_rejected if deploy_cfg else args.retry_rejected,
+            )
         elif args.paper_execute:
-            pid = args.plan_id or f"us-etf-{ny_today().isoformat()}"
-            res = execute_open_window(pid, broker, args.paper_dir, submit=args.submit)
+            res = execute_open_window(
+                args.plan_id,
+                broker,
+                args.paper_dir,
+                submit=args.submit,
+                risk=risk_cfg,
+                strategy_id=strategy_id,
+                universe_symbols=universe_syms or None,
+            )
         else:
-            res = reconcile_close(broker, args.paper_dir, plan_id=args.plan_id)
+            bars_opt = (
+                validate(pl.read_parquet(args.bars), price_decimals=2, require_dense=False)
+                if args.bars.exists()
+                else None
+            )
+            res = reconcile_close(
+                broker,
+                args.paper_dir,
+                bars=bars_opt,
+                plan_id=args.plan_id,
+                strategy_id=strategy_id,
+            )
         print(json.dumps(res, indent=2, ensure_ascii=False, default=str))
         return
 
@@ -249,7 +326,7 @@ def main() -> None:
             for mw in (20, 40, 60)
             for tv in (None, 0.12)
         ]
-        equity, orders, decisions, folds = run_stateful_wfo(
+        equity, orders, decisions, folds, oos_ledger = run_stateful_wfo_with_ledger(
             pre_bars,
             costs,
             grid,
@@ -257,6 +334,7 @@ def main() -> None:
             test_days=args.test_days,
             retry_rejected=True,
         )
+        equity = _attach_benchmark(equity, pre_bars, costs.benchmark)
         metrics = compute_metrics(
             equity, orders, benchmark_bars=pre_bars, benchmark_symbol=costs.benchmark
         )
@@ -275,27 +353,45 @@ def main() -> None:
         (args.out / "metrics.json").write_text(
             json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf8"
         )
+
+        last_fold = folds[-1]
+        final_cfg = RotationConfig(
+            momentum_window=last_fold["momentum_window"],
+            ma_window=last_fold["ma_window"],
+            top_k=last_fold["top_k"],
+            rebalance_days=last_fold["rebalance_days"],
+            rank_buffer=last_fold["rank_buffer"],
+            score_mode=last_fold["score_mode"],
+            weighting_mode=last_fold["weighting_mode"],
+            vol_window=args.vol_window,
+            target_vol=last_fold["target_vol"],
+        )
+        from src.execution.alpaca_paper import PaperDeployConfig, PaperRiskConfig, save_deploy_config
+
+        universe_syms = sorted(bars["symbol"].unique().to_list())
+        save_deploy_config(
+            PaperDeployConfig(
+                strategy_id="us_etf_rotation",
+                strategy_version="wfo_candidate",
+                universe_symbols=tuple(universe_syms),
+                rotation=final_cfg,
+                risk=PaperRiskConfig(budget_cap=float(costs.initial_cash)),
+                retry_rejected=True,
+                rebalance_anchor_date=last_fold["test_start"],
+                approved=False,
+            ),
+            args.out / "frozen_deploy_candidate.json",
+        )
+
         print(f"=== WFO OOS ({len(folds)} folds) ===")
         print(format_metrics(metrics))
 
         if holdout_d is not None and bars.filter(pl.col("date") >= holdout_d).height > 0:
-            last_fold = folds[-1]
-            final_cfg = RotationConfig(
-                momentum_window=last_fold["momentum_window"],
-                ma_window=last_fold["ma_window"],
-                top_k=last_fold["top_k"],
-                rebalance_days=last_fold["rebalance_days"],
-                rank_buffer=last_fold["rank_buffer"],
-                score_mode=last_fold["score_mode"],
-                weighting_mode=last_fold["weighting_mode"],
-                vol_window=args.vol_window,
-                target_vol=last_fold["target_vol"],
-            )
-            from src.backtest_event.ledger import PortfolioLedger
-            from src.factors.us_etf_strategy import validate_roles
-
             r_set, d_set = validate_roles(bars)
-            hold_ledger = PortfolioLedger(
+            hold_bars = bars.filter(pl.col("date") >= holdout_d).sort("date", "symbol")
+
+            # Mode 1: Cold-start holdout (warm history pre-holdout, start from 100% cash)
+            cold_ledger = PortfolioLedger(
                 costs,
                 retry_rejected=True,
                 risk_symbols=r_set,
@@ -305,24 +401,71 @@ def main() -> None:
                 d = group["date"][0]
                 rows = {row["symbol"]: row for row in group.iter_rows(named=True)}
                 if d < holdout_d:
-                    hold_ledger.warm_history(d, rows)
-                    hold_ledger.day_idx += 1
+                    cold_ledger.warm_history(d, rows)
+                    cold_ledger.day_idx += 1
                 else:
-                    hold_ledger.step_day(d, rows, final_cfg)
-            h_eq, h_ord, _ = hold_ledger.to_frames()
+                    cold_ledger.step_day(
+                        d,
+                        rows,
+                        final_cfg,
+                        fold_id=last_fold["fold"],
+                        config_hash=last_fold.get("config_hash", ""),
+                    )
+            h_eq, h_ord, _ = cold_ledger.to_frames()
+            h_eq = _attach_benchmark(h_eq, hold_bars, costs.benchmark)
             h_m = compute_metrics(
                 h_eq,
                 h_ord,
-                benchmark_bars=bars.filter(pl.col("date") >= holdout_d),
+                benchmark_bars=hold_bars,
                 benchmark_symbol=costs.benchmark,
             )
+            h_m["startup_mode"] = "cold_start"
             h_eq.write_parquet(args.out / "holdout_equity.parquet")
             h_ord.write_parquet(args.out / "holdout_orders.parquet")
             (args.out / "holdout_metrics.json").write_text(
                 json.dumps(h_m, indent=2, ensure_ascii=False), encoding="utf8"
             )
-            print("\n=== UNTOUCHED HOLDOUT ===")
+            print("\n=== UNTOUCHED HOLDOUT (cold_start) ===")
             print(format_metrics(h_m))
+
+            # Mode 2: Carryover holdout inheriting final WFO OOS ledger cash, positions, and rank buffer
+            n_eq_before = len(oos_ledger.equity_rows)
+            n_ord_before = len(oos_ledger.order_rows)
+            for group in hold_bars.partition_by("date", maintain_order=True):
+                d = group["date"][0]
+                rows = {row["symbol"]: row for row in group.iter_rows(named=True)}
+                oos_ledger.step_day(
+                    d,
+                    rows,
+                    final_cfg,
+                    fold_id=last_fold["fold"],
+                    config_hash=last_fold.get("config_hash", ""),
+                )
+            full_eq, full_ord, _ = oos_ledger.to_frames()
+            carry_eq = (
+                full_eq.slice(max(0, n_eq_before - 1))
+                .with_columns(
+                    prior_equity=pl.col("equity").shift(1),
+                    prior_date=pl.col("date").shift(1),
+                )
+                .slice(1)
+            )
+            carry_eq = _attach_benchmark(carry_eq, hold_bars, costs.benchmark)
+            carry_ord = full_ord.slice(n_ord_before)
+            carry_m = compute_metrics(
+                carry_eq,
+                carry_ord,
+                benchmark_bars=hold_bars,
+                benchmark_symbol=costs.benchmark,
+            )
+            carry_m["startup_mode"] = "carryover"
+            carry_eq.write_parquet(args.out / "holdout_carryover_equity.parquet")
+            carry_ord.write_parquet(args.out / "holdout_carryover_orders.parquet")
+            (args.out / "holdout_carryover_metrics.json").write_text(
+                json.dumps(carry_m, indent=2, ensure_ascii=False), encoding="utf8"
+            )
+            print("\n=== UNTOUCHED HOLDOUT (carryover from WFO) ===")
+            print(format_metrics(carry_m))
         return
 
     equity, orders, decisions = run_stateful_backtest(

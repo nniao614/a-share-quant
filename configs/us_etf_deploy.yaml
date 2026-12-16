@@ -1,0 +1,38 @@
+# Frozen deployment configuration template for US ETF Alpaca Paper trading.
+# Set approved: true only after WFO research gates and dry-run audit pass.
+strategy_id: us_etf_rotation
+strategy_version: v1
+approved: false
+retry_rejected: true
+rebalance_anchor_date: null
+universe_symbols:
+  - SPY
+  - QQQ
+  - IWM
+  - EFA
+  - GLD
+  - TLT
+  - IEF
+  - SHY
+rotation:
+  momentum_window: 60
+  ma_window: 60
+  top_k: 2
+  rebalance_days: 20
+  rank_buffer: 1
+  score_mode: slope_r2
+  weighting_mode: inv_vol
+  vol_window: 20
+  target_vol: 0.12
+  excess_to: cash
+  defensive_mode: best_positive
+risk:
+  budget_cap: 100000.0
+  max_order_notional: 100000.0
+  max_daily_turnover: 2.0
+  limit_collar: 0.005
+  max_quote_age_sec: 300
+  sell_timeout_sec: 60
+  buy_timeout_sec: 60
+  open_window_minutes: 90
+  enforce_market_window: true

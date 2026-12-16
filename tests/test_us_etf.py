@@ -218,3 +218,96 @@ class UsEtfTests(unittest.TestCase):
         self.assertEqual(len(yr), 1)
         stress = run_capital_stress(panel, self.costs, cfg, capitals=(500, 10000))
         self.assertEqual([r["initial_cash"] for r in stress], [500, 10000])
+
+    def test_wfo_boundary_decisions_unique_and_explain_next_day(self):
+        full = validate(_synthetic_us_panel(70), price_decimals=2, require_dense=False)
+        grid = [
+            RotationConfig(momentum_window=5, ma_window=10, top_k=1, rebalance_days=5),
+            RotationConfig(momentum_window=10, ma_window=10, top_k=2, rebalance_days=5),
+        ]
+        _, _, decs, folds = run_stateful_wfo(
+            full, self.costs, grid, train_days=30, test_days=15, retry_rejected=True
+        )
+        # Exactly one decision row per (date, symbol) even across WFO fold boundaries!
+        self.assertEqual(decs.height, decs.select("date", "symbol").unique().height)
+        self.assertIn("fold", decs.columns)
+        self.assertIn("config_hash", decs.columns)
+        for f in folds[1:]:
+            train_end = date.fromisoformat(f["train_end"])
+            bnd_rows = decs.filter(pl.col("date") == train_end)
+            self.assertEqual(bnd_rows["fold"].unique().to_list(), [f["fold"]])
+            self.assertEqual(bnd_rows["config_hash"].unique().to_list(), [f["config_hash"]])
+
+    def test_fetcher_post_cutoff_split_and_residual_guard(self):
+        from src.data_pipeline.us_etf_fetcher import _fetch_single_us_etf, _future_split_product
+
+        class _FakeSeries:
+            def __init__(self, items):
+                self._items = items
+            def __len__(self):
+                return len(self._items)
+            def items(self):
+                return iter(self._items)
+
+        class _FakeHist:
+            def __init__(self, rows, split_adj=1.0, bad_adj=False):
+                self.index = [r[0] for r in rows]
+                self.columns = ["Open", "High", "Low", "Close", "Volume", "Dividends", "Stock Splits", "Adj Close"]
+                self._rows = rows
+                self._split_adj = split_adj
+                self._bad_adj = bad_adj
+            @property
+            def empty(self):
+                return len(self._rows) == 0
+            @property
+            def iloc(self):
+                return self
+            def isna(self):
+                return self
+            def any(self):
+                class _False:
+                    def __bool__(self):
+                        return False
+                    def any(self):
+                        return False
+                return _False()
+            def sort_index(self):
+                return self
+            def __getitem__(self, key):
+                if isinstance(key, (list, int, slice)):
+                    return self
+                idx_map = {"Open": 1, "High": 2, "Low": 3, "Close": 4, "Volume": 5, "Dividends": 6, "Stock Splits": 7, "Adj Close": 8}
+                pos = idx_map[key]
+                class _Col:
+                    def __init__(self, vals):
+                        self._vals = vals
+                    def tolist(self):
+                        return self._vals
+                return _Col([r[pos] for r in self._rows])
+
+        class _FakeTicker:
+            def __init__(self, post_split=2.0, bad_adj=False):
+                self.splits = _FakeSeries([(date(2025, 6, 1), post_split)])
+                self._bad_adj = bad_adj
+                self._post_split = post_split
+            def history(self, **kwargs):
+                end = kwargs.get("end")
+                base = [
+                    (date(2025, 1, 2), 100.0, 101.0, 99.0, 100.0, 1000, 0.0, 0.0, 100.0),
+                    (date(2025, 1, 3), 102.0, 103.0, 101.0, 102.0, 1000, 0.0, 0.0, 102.0 if not self._bad_adj else 130.0),
+                ]
+                return _FakeHist(base, split_adj=self._post_split, bad_adj=self._bad_adj)
+
+        class _FakeYF:
+            def __init__(self, bad_adj=False):
+                self._bad_adj = bad_adj
+            def Ticker(self, sym):
+                return _FakeTicker(bad_adj=self._bad_adj)
+
+        self.assertAlmostEqual(_future_split_product([(date(2025, 6, 1), 2.0)], date(2025, 5, 1)), 2.0)
+        df_cut, info_cut = _fetch_single_us_etf(_FakeYF(), {"symbol": "SPY"}, "2025-01-01", "2025-05-01")
+        # 100 split-adjusted with a post-cutoff 2:1 split reconstructs back to nominal $200!
+        self.assertAlmostEqual(float(df_cut["close"][0]), 200.0)
+        self.assertEqual(info_cut["price_basis"], "reconstructed_raw")
+        with self.assertRaisesRegex(ValueError, "residual"):
+            _fetch_single_us_etf(_FakeYF(bad_adj=True), {"symbol": "SPY"}, "2025-01-01", None)
