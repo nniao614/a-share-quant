@@ -6,27 +6,61 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| src/run_etf.py、src/factors/etf_rotation.py、src/backtest_vec/wfo.py | **ETF 实验流程**：9 只核心场内 ETF 拉取、轮动策略与 WFO 样本外验证 |
-| src/data_pipeline、src/backtest_event | 行情校验（`bars.py`）、AKShare ETF 拉取（`etf_fetcher.py`）、事件撮合（`engine.py`）与绩效报告（`metrics.py`） |
+| src/run_us_etf.py、src/factors/us_etf_strategy.py、src/backtest_vec/stateful_wfo.py | **美股 ETF 实验流程**：8 只核心美股 ETF 拉取、低换手/波动率控仓轮动、连续 WFO、消融与资金压测 |
+| src/execution/ | **Alpaca Paper 执行层**：`alpaca_paper.py` 两阶段开盘调仓、`state_store.py` SQLite 幂等与恢复、`shadow_ledger.py` 分红影子账本 |
+| src/dashboard/ | **只读量化大屏**：`loader.py` 分段指标加载器 + `app.py`（Streamlit + Plotly 交互看板） |
+| src/run_etf.py、src/factors/etf_rotation.py、src/backtest_vec/wfo.py | **A 股场内 ETF 流程**：9 只核心场内 ETF 拉取、轮动策略与 WFO 样本外验证 |
+| src/data_pipeline、src/backtest_event | 行情校验（`bars.py`）、ETF 拉取（`etf_fetcher.py` / `us_etf_fetcher.py`）、逐日账本（`engine.py` / `ledger.py`）与绩效报告（`metrics.py`） |
 | src/run.py、src/backtest_vec/index.py | 单指数择时快速向量化实验 |
 | src/run_stocks.py | 旧版个股动量回放实验入口 |
-| configs、tests、.github/workflows | ETF 核心池（`universe_etf.yaml`）、费率配置（`etf_settings.yaml` / `settings.yaml`）、回归测试与 CI |
+| configs、tests、.github/workflows | A/美股配置（`universe_us_etf.yaml` / `us_etf_settings.yaml` / `universe_etf.yaml`）、回归测试与 CI |
 | src/models、notebooks | 预留的训练与 Colab 目录 |
 
-本地回放只需 `requirements-local.txt`；拉取真实 ETF 行情需额外安装 `requirements-data.txt`（`akshare`）。完整研究环境见 `requirements.txt`。架构和交易约束见 [AGENT.md](./AGENT.md)。
+本地回放只需 `requirements-local.txt`；拉取 A 股 ETF 需 `requirements-data.txt`；拉取美股 ETF、运行 Alpaca Paper 模拟盘与启动大屏分别需 `requirements-us.txt`、`requirements-paper.txt`、`requirements-dashboard.txt`。完整研究环境见 `requirements.txt`。架构和交易约束见 [AGENT.md](./AGENT.md)。
 
 ## 目前可运行的功能
 
-推荐 Python 3.11+。在仓库根目录运行以下命令即可离线运行全套单元测试与 3 个演示入口：
+推荐 Python 3.11+。在仓库根目录运行以下命令即可离线运行全套单元测试与 4 个演示入口：
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-local.txt
 python -m unittest discover -s tests
+python -m src.run_us_etf --demo --out data/us-etf-demo
 python -m src.run_etf --demo --out data/etf-demo
 python -m src.run --demo --out data/index-demo
 ```
+
+### 可选实验流程 · 美股 ETF 轮动、Alpaca Paper 与只读大屏
+
+面向小资金全自动闭环验证的美股大类 ETF 框架（`configs/universe_us_etf.yaml`：`SPY / QQQ / IWM / EFA` + `GLD / TLT / IEF / SHY`；`configs/us_etf_settings.yaml`：`lot_size=1`、2 位小数、0 印花税、0.1% 滑点），回测、连续 WFO 与 Paper 实盘共用 `src/factors/us_etf_strategy.py` 状态决策逻辑。
+
+```bash
+# 1) 安装可选依赖并拉取 2007 至今美股 ETF 日线（含 .meta.json 数据溯源）
+python -m pip install -r requirements-us.txt -r requirements-paper.txt -r requirements-dashboard.txt
+python -m src.run_us_etf --fetch --out data/us_etf_bars.parquet
+
+# 2) 运行单因素消融、连续 WFO（保留 2024+ 未触碰留出区间）与小资金 ($500~$100k) 压测
+python -m src.run_us_etf --input data/us_etf_bars.parquet --ablation --holdout-start 2024-01-01 --out data/us_ablation
+python -m src.run_us_etf --input data/us_etf_bars.parquet --wfo --holdout-start 2024-01-01 --out data/us_wfo
+python -m src.run_us_etf --input data/us_etf_bars.parquet --capital-stress --target-vol 0.12 --out data/us_cap
+
+# 3) Alpaca Paper 两阶段执行（强制 ALPACA_PAPER=true，默认 dry-run，显式加 --submit 才提交模拟单）
+export ALPACA_PAPER=true
+export ALPACA_API_KEY=...
+export ALPACA_SECRET_KEY=...
+python -m src.run_us_etf --paper-plan --bars data/us_etf_bars.parquet --paper-dir data/paper
+python -m src.run_us_etf --paper-execute --paper-dir data/paper           # 先演练，确认无误再加 --submit
+python -m src.run_us_etf --paper-reconcile --paper-dir data/paper         # 日终更新 Paper 与影子账本快照
+
+# 4) 启动只读量化大屏（Asia/Taipei 展示时区，严格隔离无交易权限）
+streamlit run src/dashboard/app.py
+```
+
+- 美股模拟盘采用 SQLite 写前状态机（`data/paper/paper_state.sqlite`）与进程锁防止重复下单；网络超时标为 `UNKNOWN` 并在下次通过 `client_order_id` 向券商恢复状态前暂停发新单。
+- 因 Alpaca Paper 不模拟现金分红，`shadow_ledger.py` 独立维护含企业行为的影子净值曲线，且绝不将影子分红计入券商可用购买力。
+- 大屏严格分段统计历史 WFO、留出区间（Holdout）与 Paper/Shadow 实盘表现，禁止跨段拼接计算统一夏普或年化收益。
 
 ### 可选实验流程 · 场内 ETF 核心池轮动与 WFO
 

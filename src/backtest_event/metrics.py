@@ -161,3 +161,69 @@ def format_metrics(metrics: dict[str, Any]) -> str:
             ]
         )
     return "\n".join(lines)
+
+
+def yearly_breakdown(
+    equity: pl.DataFrame,
+    *,
+    benchmark_bars: pl.DataFrame | None = None,
+    benchmark_symbol: str = "SPY",
+) -> list[dict[str, Any]]:
+    """Compute per-calendar-year return and max drawdown vs aligned benchmark."""
+    if equity.is_empty():
+        return []
+    eq = equity.sort("date").with_columns(year=pl.col("date").dt.year())
+    years = eq["year"].unique().sort().to_list()
+    rows: list[dict[str, Any]] = []
+    prev_end_equity: float | None = (
+        float(eq["prior_equity"][0]) if "prior_equity" in eq.columns else None
+    )
+    prev_end_date = eq["prior_date"][0] if "prior_date" in eq.columns else None
+
+    for yr in years:
+        sub = eq.filter(pl.col("year") == yr)
+        nav = sub["equity"].cast(pl.Float64)
+        base_eq = prev_end_equity if prev_end_equity is not None else float(nav[0])
+        full_nav = (
+            pl.concat([pl.Series([base_eq], dtype=pl.Float64), nav])
+            if prev_end_equity is not None
+            else nav
+        )
+        ret = float(full_nav[-1] / full_nav[0] - 1.0)
+        dd = _max_drawdown(full_nav)
+
+        bench_ret: float | None = None
+        bench_dd: float | None = None
+        if benchmark_bars is not None and not benchmark_bars.is_empty():
+            b_start = prev_end_date if prev_end_date is not None else sub["date"][0]
+            b_end = sub["date"][-1]
+            bench = (
+                benchmark_bars.filter(
+                    (pl.col("symbol") == benchmark_symbol)
+                    & pl.col("date").is_between(b_start, b_end)
+                )
+                .sort("date")
+                .select("hfq_close")
+            )
+            if bench.height >= 2:
+                b_nav = bench["hfq_close"].cast(pl.Float64)
+                bench_ret = float(b_nav[-1] / b_nav[0] - 1.0)
+                bench_dd = _max_drawdown(b_nav)
+
+        rows.append(
+            {
+                "year": int(yr),
+                "days": sub.height,
+                "return": ret,
+                "max_drawdown": dd,
+                "benchmark_return": bench_ret,
+                "benchmark_max_drawdown": bench_dd,
+                "excess_return": (
+                    (ret - bench_ret) if bench_ret is not None else None
+                ),
+            }
+        )
+        prev_end_equity = float(nav[-1])
+        prev_end_date = sub["date"][-1]
+    return rows
+

@@ -1,0 +1,8 @@
+initial_cash: 100000
+commission: 0.0
+minimum_fee: 0.0
+sell_tax: 0.0
+slippage: 0.001
+lot_size: 1
+price_decimals: 2
+benchmark: "SPY"
